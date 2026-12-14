@@ -106,6 +106,7 @@ export type StoreConfig<T> = {
 	AutoSaveJitter: number?,
 	AutoSaveRetryInterval: number?,
 	MaxBackgroundWorkers: number?,
+	MockMode: boolean?,
 	DirectChangeScanInterval: number?,
 	SearchAllCodecs: boolean?,
 	LockTimeout: number?,
@@ -443,6 +444,43 @@ local function clone(value: any, seen: {[any]: any}?): any
 	end
 	seen[value] = nil
 	return output
+end
+
+-- Isolated, in-memory backend for Studio. No live keys, budgets or history.
+local function mockCopy(value: any): any
+	if typeof(value) == "buffer" then
+		local out = buffer.create(buffer.len(value))
+		buffer.copy(out, 0, value)
+		return out
+	end
+	if typeof(value) ~= "table" then return value end
+	local out = {}
+	for key, child in pairs(value) do out[key] = mockCopy(child) end
+	return out
+end
+
+function NexusDataStore._CreateMockBackend(): any
+	local entries: {[string]: any} = {}
+	local backend = {}
+	function backend:GetAsync(key: string, _options: any?): any
+		local entry = entries[key]
+		return if entry then mockCopy(entry.Value) else nil
+	end
+	function backend:UpdateAsync(key: string, transform: (any, any) -> (any, any?, any?)): any
+		local entry = entries[key]
+		local info = if entry then {
+			GetUserIds = function() return mockCopy(entry.UserIds) end,
+			GetMetadata = function() return mockCopy(entry.Metadata) end,
+		} else nil
+		local thread = coroutine.create(transform)
+		local ok, value, userIds, metadata = coroutine.resume(thread, if entry then mockCopy(entry.Value) else nil, info)
+		if not ok then error(tostring(value)) end
+		if coroutine.status(thread) ~= "dead" then coroutine.close(thread); error("MOCK_TRANSFORM_YIELDED") end
+		if value == nil then return nil end
+		entries[key] = {Value = mockCopy(value), UserIds = mockCopy(userIds or {}), Metadata = mockCopy(metadata or {})}
+		return mockCopy(value)
+	end
+	return backend
 end
 
 local function deepEqual(a: any, b: any, seen: {[any]: {[any]: boolean}}?): boolean
@@ -2053,6 +2091,7 @@ end
 -- Read-only historical browsing. Never acquires ownership or writes player keys.
 function NexusDataStore:ListVersionsAsync(key: string | number, limit: number?): ({any}?, string?)
 	if self.Closed then return nil, "STORE_CLOSED" end
+	if self.Config.MockMode then return nil, "MOCK_HISTORY_UNSUPPORTED" end
 	if limit ~= nil and (not safeInteger(limit) or limit < 1 or limit > 100) then return nil, "INVALID_VERSION_LIMIT" end
 	local keyOK, normalizedKey = pcall(normalizeDataKey, key, self.Config.KeyPrefix)
 	if not keyOK then return nil, "INVALID_DATA_KEY:" .. tostring(normalizedKey) end
@@ -2073,6 +2112,7 @@ end
 -- Return a historical record as a detached view; it is NOT a live session.
 function NexusDataStore:GetVersionAsync(key: string | number, version: string): (Data?, any)
 	if self.Closed then return nil, "STORE_CLOSED" end
+	if self.Config.MockMode then return nil, "MOCK_HISTORY_UNSUPPORTED" end
 	if typeof(version) ~= "string" or #version < 1 or #version > 128 then return nil, "INVALID_VERSION_ID" end
 	local keyOK, normalizedKey = pcall(normalizeDataKey, key, self.Config.KeyPrefix)
 	if not keyOK then return nil, "INVALID_DATA_KEY:" .. tostring(normalizedKey) end
@@ -2257,6 +2297,7 @@ function NexusDataStore:_RecoverPendingCommit(session: any): (boolean, string?)
 			return false, "SESSION_LOST"
 		end
 		session.Revision = record.Revision
+		session.LastStorageBytes = nil
 		if record.Lock then
 			session.LastHeartbeatAt = now() - math.max(0, unix() - record.Lock.HeartbeatAt)
 		end
@@ -2572,7 +2613,7 @@ function NexusDataStore:_Heartbeat(session: any): (boolean, string?)
 	if not session:IsActive() then return false, "SESSION_INACTIVE" end
 	if now() - session.LastHeartbeatAt < self.Config.HeartbeatInterval then return true end
 	local ok, err = self:_Commit(session, false, "heartbeat")
-	if ok then self.Metrics.Heartbeats += 1 end
+	if ok then self.Metrics.Heartbeats += 1; session.NextHeartbeatAttemptAt = nil end
 	return ok, err
 end
 
@@ -2593,7 +2634,7 @@ function NexusDataStore:_BackgroundStep(currentTime: number)
 					if currentTime >= (session.NextRecoveryAt or 0) then
 						due[#due + 1] = {Session = session, Kind = "release", Deadline = heartbeatDue}
 					end
-				elseif saveDue or currentTime >= heartbeatDue then
+				elseif saveDue or (currentTime >= heartbeatDue and currentTime >= (session.NextHeartbeatAttemptAt or 0)) then
 					due[#due + 1] = {Session = session, Kind = if saveDue then "save" else "heartbeat", Deadline = math.min(heartbeatDue, if saveDue then session.NextAutoSaveAt else heartbeatDue)}
 				end
 			end
@@ -2631,6 +2672,7 @@ function NexusDataStore:_BackgroundStep(currentTime: number)
 					if not callOK then self:_Fire("AutoSaveFailed", session, tostring(ok))
 					elseif not ok then self:_Fire("AutoSaveFailed", session, err) end
 				elseif not callOK or not ok then
+					if job.Kind == "heartbeat" then session.NextHeartbeatAttemptAt = now() + (self.Config.AutoSaveRetryInterval or 5) end
 					self:_Fire(if job.Kind == "release" then "ReleaseRecoveryFailed" else "HeartbeatFailed", session, if callOK then err else tostring(ok))
 				end
 			end)
@@ -2675,7 +2717,8 @@ function NexusDataStore:_FlushShutdownConcurrent(deadline: number): (boolean, st
 				if session:IsActive() then
 					local ran, valid, err = pcall(function()
 						self:_DetectDirectChanges(session)
-						if session.Dirty then return self:SaveAsync(session, "critical") end
+						if session.PendingCommit and session.PendingCommit.Release then return self:ReleaseAsync(session) end
+						if session.Dirty or session.PendingCommit then return self:SaveAsync(session, "critical") end
 						return true
 					end)
 					if not ran then firstError = firstError or "FLUSH_EXCEPTION:" .. tostring(valid)
@@ -2702,12 +2745,14 @@ function NexusDataStore:FlushAsync(timeout: number?): (boolean, string?)
 	for _, session in ipairs(sessions) do
 		if session:IsActive() then
 			self:_DetectDirectChanges(session)
-			if session.Dirty then
+			if session.Dirty or session.PendingCommit then
 				local remaining = deadline - now()
 				if remaining <= 0 then
 					return false, "FLUSH_TIMEOUT"
 				end
-				local ok, err = self:SaveAsync(session, "critical")
+				local ok, err
+				if session.PendingCommit and session.PendingCommit.Release then ok, err = self:ReleaseAsync(session)
+				else ok, err = self:SaveAsync(session, "critical") end
 				if not ok then
 					return false, err
 				end
@@ -3151,7 +3196,7 @@ function NexusDataStore:GetHealth()
 		OrderedRemove = REQUEST_ORDERED_REMOVE,
 	}
 	for name, requestType in pairs(requestMap) do
-		if requestType then
+		if requestType and not self.Config.MockMode then
 			local ok, value = pcall(DataStoreService.GetRequestBudgetForRequestType, DataStoreService, requestType)
 			budgets[name] = ok and value or -1
 		end
@@ -3162,6 +3207,7 @@ function NexusDataStore:GetHealth()
 		CompressionVersion = self.CompressionEngineVersion,
 		ModernCompressionVersion = self.ModernCompressionEngineVersion,
 		ModernCompressionWrites = self.Config.EnableModernCompression,
+		MockMode = self.Config.MockMode == true,
 		Closed = self.Closed,
 		Closing = self.Closing,
 		JobId = self.JobId,
@@ -4349,6 +4395,12 @@ function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
 	assert(config.KeyPrefix == nil or typeof(config.KeyPrefix) == "string", "KeyPrefix must be a string")
 	assert(config.CompressionModule == nil or (typeof(config.CompressionModule) == "Instance" and config.CompressionModule:IsA("ModuleScript")), "CompressionModule must be a ModuleScript")
 	assert(config.SchemaVersion == nil or (safeInteger(config.SchemaVersion) and config.SchemaVersion >= 1), "SchemaVersion must be a positive safe integer")
+	assert(config.MockMode == nil or typeof(config.MockMode) == "boolean", "MockMode must be a boolean")
+	if config.MockMode then
+		assert(RunService:IsStudio(), "MockMode is Studio-only")
+		assert(not config.EnableCrossServerEvents and not config.EnableSessionHandoff and not config.EnableSoftShutdown and not config.AutoRestartOnPublish, "MockMode does not support cross-server coordination")
+		assert(config.OrderedDataStores == nil or next(config.OrderedDataStores) == nil, "MockMode does not support ordered stores")
+	end
 	assert(config.SearchAllCodecs == nil or typeof(config.SearchAllCodecs) == "boolean", "SearchAllCodecs must be a boolean")
 	assert(config.SearchAllCodecs ~= true or config.Compression ~= false, "SearchAllCodecs requires Compression")
 	assert(config.SearchAllCodecs ~= true or config.CompressionStrategy == "smallest" or config.CompressionPolicy == "always-smallest", "SearchAllCodecs requires a smallest strategy or policy")
@@ -4407,7 +4459,8 @@ function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
 		RetryAttempts = configNumber(config.RetryAttempts, 6, 1, "RetryAttempts", true),
 		RetryBaseDelay = retryBaseDelay,
 		RetryMaxDelay = retryMaxDelay,
-		BudgetAware = config.BudgetAware ~= false,
+		MockMode = config.MockMode == true,
+		BudgetAware = config.MockMode ~= true and config.BudgetAware ~= false,
 		BudgetWaitTimeout = configNumber(config.BudgetWaitTimeout, 10, 1, "BudgetWaitTimeout"),
 		MinimumSaveInterval = configNumber(config.MinimumSaveInterval, 3, 0, "MinimumSaveInterval"),
 		LoadTimeout = configNumber(config.LoadTimeout, config.EnableSoftShutdown == true and 60 or 30, 5, "LoadTimeout"),
@@ -4446,7 +4499,7 @@ function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
 	self.Template = clone(config.Template) :: Data
 	self.Schema = config.Schema and clone(config.Schema) or nil
 	self.SchemaVersion = self.Config.SchemaVersion
-	self.DataStore = DataStoreService:GetDataStore(self.Config.Name, self.Config.Scope)
+	self.DataStore = if self.Config.MockMode then NexusDataStore._CreateMockBackend() else DataStoreService:GetDataStore(self.Config.Name, self.Config.Scope)
 	self.JobId = game.JobId ~= "" and game.JobId or HttpService:GenerateGUID(false)
 	self.Sessions = {}
 	self.SessionById = {}
