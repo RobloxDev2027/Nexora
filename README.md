@@ -2,7 +2,7 @@
 
 **Typed, session-aware Roblox DataStore persistence.** Built for safe player progression, efficient autosaving, lossless compression and recovery.
 
-![Version](https://img.shields.io/badge/version-1.2.0--candidate-blue) ![Luau](https://img.shields.io/badge/Luau-strict-00a2ff) ![Record](https://img.shields.io/badge/record-700-informational)
+![Version](https://img.shields.io/badge/version-1.3.0--candidate-blue) ![Luau](https://img.shields.io/badge/Luau-strict-00a2ff) ![Record](https://img.shields.io/badge/record-700-informational)
 
 > **Release candidate.** Compilation, portable behavioral tests and Roblox test-universe testing are distinct. Do not deploy to production data until validated. No claim of market-leading performance is made without comparative measurements.
 
@@ -153,6 +153,63 @@ Read-only template checks remove discarded reconciliation clones; reconciliation
 - Studio-only `MockMode = true` uses a separate in-memory backend per store, does not access live DataStore keys, and supports basic open/save/peek/release. Disable cross-server events, handoff, soft shutdown, auto restart, and ordered stores in mock mode. Version history is unsupported; mock data vanishes on restart. It is not a distributed-backend simulator.
 
 If an ambiguous release is reported, stop writing to the profile and retry `ReleaseAsync`. Do not treat `COMMIT_UNCERTAIN` as success. Direct table writes bypass lifecycle guards; prefer controlled APIs. A successful save does not imply that mutations made while the write yielded were persisted.
+
+## 1.3.0 architecture preview
+
+The default store remains format 700. New options are opt-in. The 1.2.0 baseline passed portable CI; inspect Actions for the exact 1.3.0 revision.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| AdaptiveAutoSave | false | Shortens pending save deadline after a mutation burst |
+| AutoSaveBurstThreshold | 100 | Controlled mutations since confirmed save |
+| AutoSaveMinInterval | 10 | Seconds until accelerated save; never extends original deadline |
+| CompressionCacheSaves | 0 | Reuse a winning codec candidate for N subsequent saves, not old bytes |
+| MemoryStoreHints | false | Advisory release wakeup; no ownership transfer |
+| ShardingModule / ShardStoreName | nil | Opt-in manifest adapter |
+| ShardThresholdBytes | 3500000 | Inline JSON size threshold |
+| MaxShardedBytes | 16000000 | Upper bound for logical encoded record, up to 32000000 |
+
+The public constructor now infers `Store<T>` from its template. The legacy PlayersData aliases remain. Internals still contain dynamic types; this is not a full Roblox-aware typecheck. Validation stops early at the configured byte cap, and cyclic Set values return errors rather than escaping as exceptions.
+
+### Experimental sharding (isolated test universe only)
+
+Install Sharding.lua as a ModuleScript and configure it explicitly:
+
+```lua
+ShardingModule = script.Parent.Sharding,
+ShardStoreName = "Nexora_TestChunks",
+CompressionTransport = "base64",
+MaxDataBytes = 16000000,
+MaxShardedBytes = 16000000,
+ShardThresholdBytes = 3500000,
+```
+
+The adapter writes immutable UTF-8 chunks to a distinct DataStore and publishes a checksummed manifest with a compare-and-swap root update. Missing chunks, mismatches, failed writes, and conflicting root updates fail closed. Existing inline records remain readable. **All servers must support and use the same adapter before any sharded record is written.** Older readers reject the manifest; removing the adapter is not a rollback. Use a new test namespace first. No automated orphan cleanup is implemented; historical manifests can still refer to old chunks. Every oversized write (including heartbeat) may stage new chunks, so request and storage costs rise. Logical size forecasts exclude manifest and chunk overhead. Do not enable for production until real service tests and a safe retention plan are complete.
+
+### Experimental group transactions
+
+AtomicGroup.lua provides idempotent transactions over multiple participants stored in one shared record. It does not atomically modify separate existing Nexora profile keys. Use a distinct DataStore and keep group data authoritative; do not mirror balances into independently saved player profiles without a reconciliation design.
+
+```lua
+local AtomicGroup = require(script.Parent.AtomicGroup)
+local DataStoreService = game:GetService("DataStoreService")
+local Group = AtomicGroup.new(DataStoreService:GetDataStore("Nexora_Group_Test"), {
+    Template = {Coins = 100},
+    Validate = function(data) return data.Coins >= 0 and data.Coins % 1 == 0 end,
+})
+local ok, status = Group:TransactAsync("party-1", "unique-server-transaction-id", {"A", "B"}, function(data)
+    if data.A.Coins < 25 then return false end
+    data.A.Coins -= 25
+    data.B.Coins += 25
+    return true
+end)
+```
+
+Transaction IDs must uniquely identify one operation and remain stable across retries. The callback is non-yielding and side-effect-free. Receipts are never silently pruned; a full ledger rejects new transactions. A transaction marked unconfirmed must be retried with the same ID. The group limit is 3,900,000 serialized bytes.
+
+### Performance settings
+
+Use `AdaptiveAutoSave = true` for high mutation rates. It only advances deadlines; it never postpones a dirty save. Set `CompressionCacheSaves = 3` only with adaptive, legacy exhaustive search (`SearchAllCodecs = true`, `CompressionStrategy = "smallest"`, modern compression disabled). It re-encodes every current record, periodically exhaustively checks candidates, and falls back if the cached candidate fails or loses to raw storage. Size-first optimality is not guaranteed between refreshes. Keep the cache disabled if every write must search all candidates.
 
 ## Validation
 

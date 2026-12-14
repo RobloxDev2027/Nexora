@@ -32,6 +32,18 @@ local function equal(a: any, b: any): boolean
 	return true
 end
 
+local function copy(value: any): any
+	if typeof(value) == "buffer" then
+		local out = buffer.create(buffer.len(value))
+		buffer.copy(out, 0, value)
+		return out
+	end
+	if typeof(value) ~= "table" then return value end
+	local out = {}
+	for key, child in pairs(value) do out[key] = copy(child) end
+	return out
+end
+
 local function numberOption(value: number?, default: number, minimum: number, maximum: number): number
 	local result = value or default
 	assert(result >= minimum and result <= maximum and result % 1 == 0, "INVALID_SHARD_OPTION")
@@ -92,7 +104,7 @@ function Sharding:_Hydrate(raw: any): any
 	if typeof(raw) ~= "table" or raw.NexoraShard == nil then return raw end
 	assert(raw.NexoraShard == 1 and validId(raw.Generation), "INVALID_SHARD_MANIFEST")
 	assert(typeof(raw.Count) == "number" and raw.Count % 1 == 0 and raw.Count >= 1 and raw.Count <= 8192, "INVALID_SHARD_COUNT")
-	assert(typeof(raw.Bytes) == "number" and raw.Bytes % 1 == 0 and raw.Bytes >= 1 and raw.Bytes <= self.Maximum, "INVALID_SHARD_BYTES")
+	assert(typeof(raw.Bytes) == "number" and raw.Bytes % 1 == 0 and raw.Bytes >= 1 and raw.Bytes <= self.Maximum and raw.Count <= raw.Bytes, "INVALID_SHARD_BYTES")
 	assert(typeof(raw.Hash) == "string" and #raw.Hash > 0 and #raw.Hash <= 128, "INVALID_SHARD_HASH")
 	local parts = table.create(raw.Count)
 	local total = 0
@@ -167,7 +179,7 @@ function Sharding:UpdateAsync(key: string, transform: (any, any) -> (any, any?, 
 		local before, beforeInfo = self.Root:GetAsync(key, self.UncachedOptions())
 		-- Snapshot the original root independently from the callback's mutable input.
 		local input = self:_Hydrate(before)
-		if input == before and before ~= nil then input = self.Deserialize(self.Serialize(before)) end
+		if input == before and before ~= nil then input = copy(before) end
 		local thread = coroutine.create(transform)
 		local ok, value, userIds, metadata = coroutine.resume(thread, input, beforeInfo)
 		if not ok then error(tostring(value)) end

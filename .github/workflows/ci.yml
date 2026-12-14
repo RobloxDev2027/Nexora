@@ -22,6 +22,6 @@ jobs:
       - name: Build pinned Luau
         run: make -C .luau-toolchain config=release luau luau-compile -j2
       - name: Compile source and tests
-        run: .luau-toolchain/luau-compile --null DataStore.lua PlayersData.lua Compression.lua CompressionLatest.lua NexusReceipts.lua Data.lua SoftShutdownClient.client.lua tests/*.lua tests/*.luau
+        run: .luau-toolchain/luau-compile --null DataStore.lua PlayersData.lua Compression.lua CompressionLatest.lua NexusReceipts.lua Sharding.lua AtomicGroup.lua Data.lua SoftShutdownClient.client.lua tests/*.lua tests/*.luau
       - name: Run behavioral and codec regressions
         run: python3 tools/run_behavioral_tests.py --luau .luau-toolchain/luau

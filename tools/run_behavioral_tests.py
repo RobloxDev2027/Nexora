@@ -22,9 +22,12 @@ local DataStore = (function()
 '''
 tests = (ROOT / 'tests/PortableSessionRegression.luau').read_text() + '\n' + (ROOT / 'tests/PortableCompressionPolicyRegression.luau').read_text() + '\n' + (ROOT / 'tests/PortableSoftShutdownRegression.luau').read_text() + '\n' + (ROOT / 'tests/PortableFramePacingRegression.luau').read_text() + '\n' + (ROOT / 'tests/PortableAutoPublishRegression.luau').read_text() + '\n' + (ROOT / 'tests/PortableV9Regression.luau').read_text() + '\n' + (ROOT / 'tests/PortableReceiptRegression.luau').read_text() + '\n' + (ROOT / 'tests/PortableNexoraRegression.luau').read_text()
 receipts_source = (ROOT / 'NexusReceipts.lua').read_text()
+shard_source = (ROOT / 'Sharding.lua').read_text()
+group_source = (ROOT / 'AtomicGroup.lua').read_text()
+protocol_tests = (ROOT / 'tests/PortableProtocolRegression.luau').read_text()
 with tempfile.TemporaryDirectory(prefix='nexus-tests-') as directory:
     bundle = Path(directory) / 'suite.luau'
-    bundle.write_text(prelude + source + '\nend)()\nlocal NexusReceipts = (function()\n' + receipts_source + '\nend)()\n' + tests)
+    bundle.write_text(prelude + source + '\nend)()\nlocal NexusReceipts = (function()\n' + receipts_source + '\nend)()\nlocal Sharding = (function()\n' + shard_source + '\nend)()\nlocal AtomicGroup = (function()\n' + group_source + '\nend)()\n' + tests + '\n' + protocol_tests)
     session_result = subprocess.run([args.luau, str(bundle)])
     codec = (ROOT / 'Compression.lua').read_text()
     regression = (ROOT / 'tests/CompressionRegression.server.lua').read_text()

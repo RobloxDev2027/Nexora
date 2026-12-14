@@ -1003,7 +1003,7 @@ local function reconcileTemplate(data: any, template: any, enforceTypes: boolean
 end
 
 local function validateSerializable(value: any, state: any, path: string, maxDepth: number, maxNodes: number, depth: number): (boolean, string?)
-	if state.MaxBytes and state.Bytes > state.MaxBytes then return false, "MAX_DATA_BYTES_EXCEEDED" end
+	if state.MaxBytes and state.Bytes > state.MaxBytes then return false, ("MAX_DATA_BYTES_EXCEEDED:%d>%d"):format(state.Bytes, state.MaxBytes) end
 	if depth > maxDepth then
 		return false, "MAX_DEPTH_EXCEEDED:" .. path
 	end
@@ -1379,7 +1379,7 @@ function NexusDataStore:_EncodeRecord(record: any, hint: any?): (any?, string?, 
 		if tonumber(self.CompressionEngine.PackedCodecVersion) == 232 then table.insert(codecModes, "packed") end
 		if tonumber(self.CompressionEngine.RunLengthCodecVersion) == 233 then table.insert(codecModes, "rle") end
 	end
-	local hintUsed = hint ~= nil and self.Config.SearchAllCodecs and not alwaysCompressed and not self.Config.EnableModernCompression and (self.Config.CompressionCacheSaves or 0) > 0
+	local hintUsed = hint ~= nil and (hint.RawBytes == nil or math.abs(rawBytes - hint.RawBytes) <= hint.RawBytes * 0.5) and self.Config.SearchAllCodecs and not alwaysCompressed and not self.Config.EnableModernCompression and (self.Config.CompressionCacheSaves or 0) > 0
 	if hintUsed then
 		local supported = false
 		for _, mode in ipairs(codecModes) do if mode == hint.Mode then supported = true; break end end
@@ -2530,7 +2530,7 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 				end
 				record.LastCommitId = commitId
 				local hint = session.CompressionHint
-				if hint and (hint.Remaining <= 0 or math.abs(hint.Bytes - (session.LastStorageBytes or 0)) > hint.Bytes * 0.5) then hint = nil end
+				if hint and hint.Remaining <= 0 then hint = nil end
 				local encoded, encodeErr, currentReport = self:_EncodeRecord(record, hint)
 				if encoded == nil then
 					saveError = encodeErr
@@ -2570,7 +2570,7 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 			session.LastStorageBytes = encodeReport.StorageBytes
 			if (self.Config.CompressionCacheSaves or 0) > 0 and encodeReport.CandidateMode and encodeReport.PersistedCompressed then
 				local remaining = if encodeReport.CandidateHintUsed and session.CompressionHint then session.CompressionHint.Remaining - 1 else self.Config.CompressionCacheSaves
-				session.CompressionHint = {Mode = encodeReport.CandidateMode, Dictionary = encodeReport.DictionaryEnabled, Remaining = remaining, Bytes = encodeReport.StorageBytes}
+				session.CompressionHint = {Mode = encodeReport.CandidateMode, Dictionary = encodeReport.DictionaryEnabled, Remaining = remaining, RawBytes = encodeReport.RawStorageEstimate}
 			else session.CompressionHint = nil end
 		else session.CompressionHint = nil end
 		self:_RecordEncoding(encodeReport)
@@ -4633,7 +4633,7 @@ function NexusDataStore.new<T>(config: StoreConfig<T>): Store<T>
 	if config.ShardingModule then
 		local Sharding = require(config.ShardingModule)
 		local chunks = DataStoreService:GetDataStore(self.Config.ShardStoreName, self.Config.Scope)
-		self.DataStore = Sharding.new(self.DataStore, chunks, {ThresholdBytes = self.Config.ShardThresholdBytes, MaxBytes = self.Config.MaxStoredBytes, WaitForBudget = function() return self:_WaitForBudgets(REQUEST_STANDARD_UPDATE) end})
+		self.DataStore = Sharding.new(self.DataStore, chunks, {ThresholdBytes = math.min(self.Config.ShardThresholdBytes, self.Config.MaxStoredBytes), MaxBytes = self.Config.MaxStoredBytes, WaitForBudget = function() return self:_WaitForBudgets(REQUEST_STANDARD_UPDATE) end})
 	end
 	if self.Config.MemoryStoreHints then
 		local ok, map = pcall(function()

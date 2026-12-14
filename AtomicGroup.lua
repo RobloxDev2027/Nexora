@@ -31,6 +31,14 @@ local function clone(value: any): any
 	return out
 end
 
+local function equal(a: any, b: any): boolean
+	if a == b then return true end
+	if typeof(a) ~= "table" or typeof(b) ~= "table" then return false end
+	for key, value in pairs(a) do if not equal(value, b[key]) then return false end end
+	for key in pairs(b) do if a[key] == nil then return false end end
+	return true
+end
+
 local function identifier(value: any, maximum: number): boolean
 	return typeof(value) == "string" and #value > 0 and #value <= maximum and utf8.len(value) ~= nil
 end
@@ -86,6 +94,9 @@ end
 function AtomicGroup:TransactAsync(key: string, transactionId: string, participants: {string}, callback: (any) -> boolean): (boolean, string)
 	if not identifier(key, 50) or not identifier(transactionId, 128) or typeof(callback) ~= "function" then return false, "INVALID_TRANSACTION" end
 	if typeof(participants) ~= "table" or #participants == 0 or #participants > self.MaxMembers or count(participants) ~= #participants then return false, "INVALID_PARTICIPANTS" end
+	for index in pairs(participants) do
+		if typeof(index) ~= "number" or index % 1 ~= 0 or index < 1 or index > #participants then return false, "INVALID_PARTICIPANTS" end
+	end
 	local ids = table.clone(participants)
 	local allowed: {[string]: boolean} = {}
 	for _, id in ipairs(ids) do
@@ -130,7 +141,7 @@ function AtomicGroup:TransactAsync(key: string, transactionId: string, participa
 		assert(#encoded <= 3900000, "GROUP_RECORD_LIMIT")
 		-- Decode and reject lossy representations before publication.
 		local decoded = self.Decode(encoded)
-		assert(committed(decoded), "GROUP_SERIALIZATION_FAILED")
+		assert(committed(decoded) and equal(decoded, nextRecord), "GROUP_SERIALIZATION_FAILED")
 		outcome = "committed"
 		if keyInfo then return nextRecord, keyInfo:GetUserIds(), keyInfo:GetMetadata() end
 		return nextRecord

@@ -12,7 +12,7 @@ nexoraTest("API aliases preserve existing implementations", function()
 	assert(DataStore.StartPlayerSessionAsync == DataStore.OpenPlayerAsync)
 	assert(DataStore.GetProfile == DataStore.GetSession)
 	assert(session.EndSessionAsync == session.ReleaseAsync)
-	assert(DataStore.RecordFormat == 700 and DataStore.Version == "1.2.0")
+	assert(DataStore.RecordFormat == 700 and DataStore.Version == "1.3.0")
 end)
 
 nexoraTest("Persisted proof is detached from pending edits", function()
@@ -253,6 +253,68 @@ nexoraTest("Yielding migrations are rejected without modifying input", function(
 	local migrated, err = store:_ApplyMigrations(data, 1, session.Key)
 	assert(migrated == nil and string.find(err, "CALLBACK_YIELDED", 1, true) ~= nil)
 	assert(data.Coins == 10)
+end)
+
+
+nexoraTest("Adaptive autosave accelerates bursts but not isolated edits", function()
+	local session = profile()
+	local store = session.Store
+	store.Config.AdaptiveAutoSave = true
+	store.Config.AutoSave = true
+	store.Config.AutoSaveBurstThreshold = 3
+	store.Config.AutoSaveMinInterval = 5
+	local deadline = os.clock() + 30
+	session.NextAutoSaveAt = deadline
+	assert(session:Set("Coins", 11))
+	assert(session.NextAutoSaveAt == deadline)
+	assert(session:Set("Coins", 12))
+	assert(session:Set("Coins", 13))
+	assert(session.NextAutoSaveAt <= os.clock() + 5)
+	local accelerated = session.NextAutoSaveAt
+	assert(session:Set("Coins", 14))
+	assert(session.NextAutoSaveAt <= accelerated)
+end)
+
+nexoraTest("Cyclic path values fail cleanly without mutating profile", function()
+	local session = profile()
+	local value = {}
+	value.Self = value
+	local ok, err = session:Set("Inventory", value)
+	assert(not ok and string.find(err, "INVALID_MUTATION_VALUE:", 1, true) == 1)
+	assert(session.Data.Inventory[1] == "Potion")
+end)
+
+nexoraTest("MemoryStore hints are optional and owner-specific", function()
+	local session = profile()
+	local store = session.Store
+	assert(not store:_ReadReleaseHint("key", "owner"))
+	store.ReleaseHints = {GetAsync = function() error("UNAVAILABLE") end}
+	assert(not store:_ReadReleaseHint("key", "owner"))
+	store.ReleaseHints.GetAsync = function() return {SessionId = "other"} end
+	assert(not store:_ReadReleaseHint("key", "owner"))
+	store.ReleaseHints.GetAsync = function() return {SessionId = "owner"} end
+	assert(store:_ReadReleaseHint("key", "owner"))
+end)
+
+nexoraTest("Compression hints encode current content and fall back if unsuitable", function()
+	local store, calls = newPolicyStore(100)
+	store.Config.CompressionPolicy = "adaptive"
+	store.Config.CompressionMinBytes = 0
+	store.Config.CompressionStrategy = "smallest"
+	store.Config.SearchAllCodecs = true
+	store.Config.CompressionCacheSaves = 3
+	local raw = {Data = {Coins = 1}}
+	local output, err, report = store:_EncodeRecord(raw)
+	assert(output, tostring(err))
+	assert(report.CandidateMode == "rle" and #calls == 8)
+	local hint = {Mode = report.CandidateMode, Dictionary = report.DictionaryEnabled, RawBytes = report.RawStorageEstimate}
+	raw.Data.Coins = 2
+	local _, _, cached = store:_EncodeRecord(raw, hint)
+	assert(cached.CandidateHintUsed and #calls == 9)
+	local count = #calls
+	hint.RawBytes = 1
+	local _, _, full = store:_EncodeRecord(raw, hint)
+	assert(not full.CandidateHintUsed and #calls == count + 8)
 end)
 
 print("Nexora focused regressions passed:", nexoraPassed)
