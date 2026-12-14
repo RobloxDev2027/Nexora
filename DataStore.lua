@@ -105,6 +105,7 @@ export type StoreConfig<T> = {
 	AutoSaveInterval: number?,
 	AutoSaveJitter: number?,
 	AutoSaveRetryInterval: number?,
+	MaxBackgroundWorkers: number?,
 	DirectChangeScanInterval: number?,
 	SearchAllCodecs: boolean?,
 	LockTimeout: number?,
@@ -156,6 +157,26 @@ export type Snapshot<T> = {
 	Revision: number,
 }
 
+export type SessionStatus = {
+	Key: string,
+	SessionId: string,
+	Active: boolean,
+	Dirty: boolean,
+	Revision: number,
+	SchemaVersion: number,
+	Age: number,
+	LastSaveAge: number,
+	LastHeartbeatAge: number,
+	NextAutoSaveIn: number,
+	CommitBusy: boolean,
+	Releasing: boolean,
+	SavePending: boolean,
+	HeartbeatPending: boolean,
+	Mutations: number,
+	UncertainCommit: boolean,
+	LastStorageBytes: number?,
+}
+
 export type Session<T> = {
 	Store: any,
 	Key: string,
@@ -199,7 +220,7 @@ export type Session<T> = {
 	ReleaseAsync: (self: Session<T>) -> (boolean, string?),
 	EndSessionAsync: (self: Session<T>) -> (boolean, string?),
 	IsPersisted: (self: Session<T>, path: Path, expected: any) -> boolean,
-	GetStatus: (self: Session<T>) -> {[string]: any},
+	GetStatus: (self: Session<T>) -> SessionStatus,
 	GetStats: (self: Session<T>) -> {[string]: any},
 	GetChangeJournal: (self: Session<T>, limit: number?) -> {any},
 	ClearChangeJournal: (self: Session<T>) -> number,
@@ -339,7 +360,7 @@ local activeSoftShutdownStores = setmetatable({}, {__mode = "k"})
 
 local NexusDataStore: any = {}
 NexusDataStore.__index = NexusDataStore
-NexusDataStore.Version = "1.1.0"
+NexusDataStore.Version = "1.2.0"
 NexusDataStore.RecordFormat = 700
 NexusDataStore.RequiredCompressionVersion = "2.3.0"
 NexusDataStore.ModernCompressionVersion = "2.6.5"
@@ -1773,6 +1794,11 @@ function NexusDataStore:_WithLocalMutex(map: any, key: string, timeout: number, 
 	return a, b, c
 end
 
+function NexusDataStore:_NextSaveAt(timestamp: number): number
+	local jitter = self.Config.AutoSaveJitter or 0
+	return timestamp + self.Config.AutoSaveInterval * (1 - (if jitter > 0 then jitter * math.random() else 0))
+end
+
 function NexusDataStore:_CreateSession(key: string, record: any, sessionId: string, context: OpenContext): Session<Data>
 	-- These snapshots are both read-only references until one is replaced.
 	-- Sharing them removes a redundant full-data clone on every load.
@@ -1793,7 +1819,7 @@ function NexusDataStore:_CreateSession(key: string, record: any, sessionId: stri
 		OpenedAt = now(),
 		LastSaveAt = now(),
 		LastHeartbeatAt = now(),
-		NextAutoSaveAt = now() + self.Config.AutoSaveInterval * (1 - (if (self.Config.AutoSaveJitter or 0) > 0 then self.Config.AutoSaveJitter * math.random() else 0)),
+		NextAutoSaveAt = self:_NextSaveAt(now()),
 		NextDirectScanAt = 0,
 		LastPersistedSnapshot = persistedSnapshot :: Data,
 		ObservedSnapshot = self.Config.DetectDirectChanges and persistedSnapshot or nil,
@@ -1917,7 +1943,8 @@ function NexusDataStore:OpenAsync(key: string | number, context: OpenContext?): 
 					record.Data = reconciled :: Data
 					record.SchemaVersion = self.SchemaVersion
 					if changedOnLoad then
-						record.Revision = (tonumber(record.Revision) or 0) + 1
+						if record.Revision >= MAX_SAFE_INTEGER then acquireError = "REVISION_EXHAUSTED"; return nil end
+						record.Revision += 1
 					end
 					record.UpdatedAt = unix()
 					self:_LockRecord(record, sessionId)
@@ -1958,7 +1985,7 @@ function NexusDataStore:OpenAsync(key: string | number, context: OpenContext?): 
 			end
 		until false
 
-		if not success then
+		if not success or (result == nil and acquireError == nil) then
 			-- The lock acquisition may have committed even if its acknowledgement was lost.
 			local confirmed = self:_ReadUncachedRecord(normalizedKey)
 			if confirmed and self:_OwnsRecord(confirmed, {SessionId = sessionId}) then
@@ -2212,6 +2239,56 @@ function NexusDataStore:_DetectDirectChanges(session: any)
 	end
 end
 
+-- Recover an earlier ambiguous acknowledgement before issuing a new commit ID.
+-- Never overwrite an unknown owner or revision. Caller holds the commit mutex.
+function NexusDataStore:_RecoverPendingCommit(session: any): (boolean, string?)
+	local pending = session.PendingCommit
+	if not pending then return true end
+	local record, readError = self:_ReadUncachedRecord(session.Key)
+	if not record then return false, "COMMIT_UNCERTAIN:" .. tostring(readError or "RECORD_MISSING") end
+	if record.LastCommitId == pending.Id then
+		if pending.Release then
+			if record.Lock ~= nil then
+				self:_LoseSession(session, "SESSION_LOST")
+				return false, "SESSION_LOST"
+			end
+		elseif not self:_OwnsRecord(record, session) then
+			self:_LoseSession(session, "SESSION_LOST")
+			return false, "SESSION_LOST"
+		end
+		session.Revision = record.Revision
+		if record.Lock then
+			session.LastHeartbeatAt = now() - math.max(0, unix() - record.Lock.HeartbeatAt)
+		end
+		if pending.PersistData then
+			-- Use the confirmed backend record, not mutable live state.
+			local snapshot = clone(record.Data)
+			session.LastPersistedSnapshot = snapshot
+			session.Dirty = not deepEqual(session.Data, snapshot)
+			session.ObservedSnapshot = self.Config.DetectDirectChanges and snapshot or nil
+			session.LastSaveAt = now()
+			session.NextAutoSaveAt = self:_NextSaveAt(session.LastSaveAt)
+		end
+		session.PendingCommit = nil
+		self.Metrics.RecoveredCommits = (self.Metrics.RecoveredCommits or 0) + 1
+		if pending.Release then
+			if session.Dirty then
+				self:_LoseSession(session, "CONCURRENT_MUTATION_DURING_RELEASE")
+				return false, "CONCURRENT_MUTATION_DURING_RELEASE"
+			end
+			return true, "RELEASE_CONFIRMED"
+		end
+		return true
+	end
+	if self:_OwnsRecord(record, session) and record.Revision == pending.BaseRevision then
+		-- The uncached record still reflects the pre-attempt revision.
+		session.PendingCommit = nil
+		return true
+	end
+	self:_LoseSession(session, "UNRESOLVED_COMMIT_CONFLICT")
+	return false, "UNRESOLVED_COMMIT_CONFLICT"
+end
+
 function NexusDataStore:_Commit(session: any, release: boolean, reason: string): (boolean, string?)
 	if not session or not session:IsActive() then
 		return false, "SESSION_INACTIVE"
@@ -2225,6 +2302,12 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 	end
 	local protectedOK, commitOK, commitErr = pcall(function()
 		if session.Releasing and not release then return false, "SESSION_RELEASING" end
+		if session.PendingCommit then
+			if session.PendingCommit.Release and not release then return false, "RELEASE_UNCERTAIN" end
+			local recovered, recoveryStatus = self:_RecoverPendingCommit(session)
+			if not recovered then return false, recoveryStatus end
+			if recoveryStatus == "RELEASE_CONFIRMED" then return true end
+		end
 		-- A queued save may have been fully persisted by the earlier writer.
 		-- Recheck after acquiring the per-session lock to avoid a duplicate UpdateAsync.
 		if not release and reason ~= "heartbeat" and not session.Dirty then
@@ -2257,6 +2340,7 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 		local nextRevision = session.Revision
 		local startTime = commitStartedAt
 		local commitId = HttpService:GenerateGUID(false)
+		session.PendingCommit = {Id = commitId, BaseRevision = session.Revision, Release = release, PersistData = persistData}
 		local encodeReport
 
 		local success, result = self:_Retry(function()
@@ -2271,6 +2355,10 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 					return nil
 				end
 				if record.LastCommitId == commitId then
+					if (release and record.Lock ~= nil) or (not release and not self:_OwnsRecord(record, session)) then
+						saveError = "SESSION_LOST"
+						return nil
+					end
 					nextRevision = tonumber(record.Revision) or session.Revision
 					local repeatedEncoded, repeatedEncodeErr, repeatedReport = self:_EncodeRecord(record)
 					if repeatedEncoded == nil then
@@ -2294,6 +2382,7 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 				-- the exact same snapshot and revision decision.
 				if (hadDirty and persistData) or release then
 					local dataChanged = hadDirty and persistData
+					if dataChanged and remoteRevision >= MAX_SAFE_INTEGER then saveError = "REVISION_EXHAUSTED"; return nil end
 					nextRevision = remoteRevision + (dataChanged and 1 or 0)
 					if dataChanged or release then
 						record.Data = snapshot
@@ -2318,8 +2407,8 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 			end)
 		end, REQUEST_STANDARD_UPDATE, commitDeadline, "SAVE_TIMEOUT")
 
-		if not success then
-			-- An UpdateAsync error is not proof that the backend rejected the write.
+		if not success or (result == nil and saveError == nil) then
+			-- An UpdateAsync error or missing result is not proof that the backend rejected the write.
 			-- Verify the unique commit id against an uncached read before failing.
 			local confirmed = self:_ReadUncachedRecord(session.Key)
 			if confirmed and confirmed.LastCommitId == commitId
@@ -2330,29 +2419,33 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 				encodeReport = nil
 			else
 				self.Metrics.SaveFailed += 1
-				return false, tostring(result)
+				self.Metrics.UncertainCommits = (self.Metrics.UncertainCommits or 0) + 1
+				return false, "COMMIT_UNCERTAIN:" .. tostring(result)
 			end
 		end
 		if saveError then
+			session.PendingCommit = nil
 			self.Metrics.SaveFailed += 1
 			if saveError == "SESSION_LOST" or saveError == "REVISION_CONFLICT" then
 				self:_LoseSession(session, saveError)
 			end
 			return false, saveError
 		end
+		session.PendingCommit = nil
+		if encodeReport and finiteNumber(encodeReport.StorageBytes) then session.LastStorageBytes = encodeReport.StorageBytes end
 		self:_RecordEncoding(encodeReport)
 		session.Revision = nextRevision
 		session.LastHeartbeatAt = now()
 		local changedDuringCommit = false
 		if persistData then
 			session.LastSaveAt = now()
-			session.NextAutoSaveAt = session.LastSaveAt + self.Config.AutoSaveInterval
+			session.NextAutoSaveAt = self:_NextSaveAt(session.LastSaveAt)
 			session.LastPersistedSnapshot = snapshot
 			-- Controlled mutations increment MutationId, which is much cheaper to test
 			-- than a deep comparison. Only fall back to deepEqual when direct table edits
 			-- are enabled and no tracked mutation occurred during the request.
 			changedDuringCommit = session.MutationId ~= mutationIdAtStart
-			if not changedDuringCommit and self.Config.DetectDirectChanges then
+			if not changedDuringCommit and (release or self.Config.DetectDirectChanges) then
 				changedDuringCommit = not deepEqual(session.Data, snapshot)
 			end
 			if changedDuringCommit then
@@ -2403,11 +2496,10 @@ function NexusDataStore:SaveAsync(session: any, priority: SavePriority?): (boole
 	if priority ~= "normal" and priority ~= "high" and priority ~= "critical" then
 		return false, "INVALID_SAVE_PRIORITY"
 	end
-	if not session.Dirty then
+	if session.PendingCommit and session.PendingCommit.Release then return false, "RELEASE_UNCERTAIN" end
+	if not session.Dirty and not session.PendingCommit then
 		self:_DetectDirectChanges(session)
-		if not session.Dirty then
-			return true
-		end
+		if not session.Dirty then return true end
 	end
 	if priority == "normal" and now() - session.LastSaveAt < self.Config.MinimumSaveInterval then
 		return true, "DEFERRED"
@@ -2433,6 +2525,7 @@ function NexusDataStore:_LoseSession(session: any, reason: string)
 	end
 	session.Active = false
 	session.Releasing = false
+	session.PendingCommit = nil
 	self:_UnregisterSession(session)
 	self.Metrics.SessionLost += 1
 	self:_Fire("SessionLost", session, reason)
@@ -2475,18 +2568,73 @@ function NexusDataStore:ReleaseAsync(session: any): (boolean, string?)
 	return true
 end
 
-function NexusDataStore:_Heartbeat(session: any)
-	if not session:IsActive() then
-		return
-	end
-	if now() - session.LastHeartbeatAt < self.Config.HeartbeatInterval then
-		return
-	end
+function NexusDataStore:_Heartbeat(session: any): (boolean, string?)
+	if not session:IsActive() then return false, "SESSION_INACTIVE" end
+	if now() - session.LastHeartbeatAt < self.Config.HeartbeatInterval then return true end
 	local ok, err = self:_Commit(session, false, "heartbeat")
-	if ok then
-		self.Metrics.Heartbeats += 1
-	else
-		self:_Fire("HeartbeatFailed", session, err)
+	if ok then self.Metrics.Heartbeats += 1 end
+	return ok, err
+end
+
+-- Budget-aware background work is bounded per store. Oldest due lock gets priority.
+function NexusDataStore:_BackgroundStep(currentTime: number)
+	local due = {}
+	for _, session in pairs(self.Sessions) do
+		if session:IsActive() and not session.Releasing then
+			if self.Config.DetectDirectChanges and not session.Dirty and currentTime >= (session.NextDirectScanAt or 0) then
+				session.NextDirectScanAt = currentTime + (self.Config.DirectChangeScanInterval or 1)
+				self:_DetectDirectChanges(session)
+			end
+			if session:IsActive() and not session.Releasing and not session.CommitBusy and not session.SavePending and not session.HeartbeatPending then
+				local heartbeatDue = session.LastHeartbeatAt + self.Config.HeartbeatInterval
+				local saveDue = self.Config.AutoSave and session.Dirty and currentTime >= session.NextAutoSaveAt
+				local uncertainRelease = session.PendingCommit and session.PendingCommit.Release
+				if uncertainRelease then
+					if currentTime >= (session.NextRecoveryAt or 0) then
+						due[#due + 1] = {Session = session, Kind = "release", Deadline = heartbeatDue}
+					end
+				elseif saveDue or currentTime >= heartbeatDue then
+					due[#due + 1] = {Session = session, Kind = if saveDue then "save" else "heartbeat", Deadline = math.min(heartbeatDue, if saveDue then session.NextAutoSaveAt else heartbeatDue)}
+				end
+			end
+		end
+	end
+	table.sort(due, function(a, b) return a.Deadline < b.Deadline end)
+	local available = (self.Config.MaxBackgroundWorkers or 8) - (self.BackgroundInFlight or 0)
+	for index = 1, math.min(available, #due) do
+		local job = due[index]
+		local session = job.Session
+		if session:IsActive() and not session.Releasing and not session.CommitBusy and not session.SavePending and not session.HeartbeatPending then
+			self.BackgroundInFlight = (self.BackgroundInFlight or 0) + 1
+			if job.Kind == "save" then
+				session.SavePending = true
+				session.NextAutoSaveAt = self:_NextSaveAt(currentTime)
+			elseif job.Kind == "release" then
+				session.SavePending = true
+				session.NextRecoveryAt = currentTime + (self.Config.AutoSaveRetryInterval or 5)
+			else session.HeartbeatPending = true end
+			task.spawn(function()
+				local callOK, ok, err = pcall(function()
+					if job.Kind == "save" then return self:SaveAsync(session, "normal") end
+					if job.Kind == "release" then return self:ReleaseAsync(session) end
+					return self:_Heartbeat(session)
+				end)
+				session.SavePending = false
+				session.HeartbeatPending = false
+				self.BackgroundInFlight -= 1
+				if job.Kind == "save" and (not callOK or not ok or err == "DEFERRED") then
+					if session:IsActive() and session.Dirty then
+						local retryDelay = self.Config.AutoSaveRetryInterval or 5
+						if err == "DEFERRED" then retryDelay = math.max(1, self.Config.MinimumSaveInterval - (now() - session.LastSaveAt)) end
+						session.NextAutoSaveAt = math.min(session.NextAutoSaveAt, now() + retryDelay)
+					end
+					if not callOK then self:_Fire("AutoSaveFailed", session, tostring(ok))
+					elseif not ok then self:_Fire("AutoSaveFailed", session, err) end
+				elseif not callOK or not ok then
+					self:_Fire(if job.Kind == "release" then "ReleaseRecoveryFailed" else "HeartbeatFailed", session, if callOK then err else tostring(ok))
+				end
+			end)
+		end
 	end
 end
 
@@ -2494,60 +2642,11 @@ function NexusDataStore:_BackgroundLoop()
 	task.spawn(function()
 		while not self.Closed do
 			if not self.Closing then
-				local sessions = {}
-				for _, session in pairs(self.Sessions) do
-					table.insert(sessions, session)
-				end
-				local currentTime = now()
 				if self.Config.EnableSoftShutdown then
 					self:_SoftShutdownTick(os.time())
 					if self.Config.AutoRestartOnPublish then self:_AutoPublishTeleportTick(os.time()) end
 				end
-				for _, session in ipairs(sessions) do
-					if session:IsActive() and not session.Releasing then
-						-- Controlled mutations already mark Dirty. Only scan a clean session for
-						-- raw/direct table edits; this avoids an O(data) deepEqual every second
-						-- while a record is already waiting to save.
-						if self.Config.DetectDirectChanges and not session.Dirty and (currentTime >= (session.NextDirectScanAt or 0) or (self.Config.AutoSave and currentTime >= session.NextAutoSaveAt and session.DirectScanCoveredDue ~= session.NextAutoSaveAt)) then
-							session.NextDirectScanAt = currentTime + (self.Config.DirectChangeScanInterval or 1)
-							self:_DetectDirectChanges(session)
-							if not session.Dirty and self.Config.AutoSave and currentTime >= session.NextAutoSaveAt then session.DirectScanCoveredDue = session.NextAutoSaveAt end
-						end
-						if self.Config.AutoSave
-							and session.Dirty
-							and currentTime >= session.NextAutoSaveAt
-							and not session.SavePending
-							and not session.CommitBusy then
-							session.SavePending = true
-							session.NextAutoSaveAt = currentTime + self.Config.AutoSaveInterval
-							task.spawn(function()
-								local callOK, ok, err = pcall(self.SaveAsync, self, session, "normal")
-								session.SavePending = false
-								if not callOK or not ok or err == "DEFERRED" then
-									if session:IsActive() and not session.Releasing and session.Dirty then
-										local retryDelay = self.Config.AutoSaveRetryInterval or 5
-										if err == "DEFERRED" then retryDelay = math.max(1, self.Config.MinimumSaveInterval - (now() - session.LastSaveAt)) end
-										session.NextAutoSaveAt = math.min(session.NextAutoSaveAt, now() + retryDelay)
-									end
-									if not callOK then self:_Fire("AutoSaveFailed", session, tostring(ok))
-									elseif not ok then self:_Fire("AutoSaveFailed", session, err) end
-								end
-							end)
-						elseif currentTime - session.LastHeartbeatAt >= self.Config.HeartbeatInterval
-							and not session.HeartbeatPending
-							and not session.SavePending
-							and not session.CommitBusy then
-							session.HeartbeatPending = true
-							task.spawn(function()
-								local callOK, err = pcall(self._Heartbeat, self, session)
-								session.HeartbeatPending = false
-								if not callOK then
-									self:_Fire("HeartbeatFailed", session, tostring(err))
-								end
-							end)
-						end
-					end
-				end
+				self:_BackgroundStep(now())
 			end
 			task.wait(1)
 		end
@@ -3033,6 +3132,7 @@ function NexusDataStore:GetMetrics()
 			end
 		end
 	end
+	output.BackgroundInFlight = self.BackgroundInFlight or 0
 	output.ActiveSessions = active
 	output.DirtySessions = dirty
 	output.AverageLoadTime = output.Opened > 0 and output.LoadTime / output.Opened or 0
@@ -3668,6 +3768,7 @@ function Session:_CanMutate(): (boolean, string?)
 	if self.Releasing then
 		return false, "SESSION_RELEASING"
 	end
+	if self.PendingCommit and self.PendingCommit.Release then return false, "RELEASE_UNCERTAIN" end
 	if self.Store.SoftShutdownFrozen then return false, "SOFT_SHUTDOWN_FROZEN" end
 	return true
 end
@@ -3692,7 +3793,7 @@ function Session:_EmitChange(path: {PathKey}?, newValue: any, oldValue: any)
 	for _, callback in ipairs(callbacks) do
 		task.spawn(callback, clone(newValue), clone(oldValue), self, path and clone(path) or nil)
 	end
-	self.Store:_Fire("Changed", self, path and clone(path) or nil, clone(newValue), clone(oldValue))
+	if self.Store.Events.Changed then self.Store:_Fire("Changed", self, path and clone(path) or nil, clone(newValue), clone(oldValue)) end
 end
 
 function Session:_CommitDraft(draft: any, path: {PathKey}?, oldValue: any, newValue: any): (boolean, string?)
@@ -4167,7 +4268,7 @@ function Session:ClearChangeJournal(): number
 	return count
 end
 
-function Session:GetStatus()
+function Session:GetStatus(): SessionStatus
 	return {
 		Key = self.Key,
 		SessionId = self.SessionId,
@@ -4184,6 +4285,8 @@ function Session:GetStatus()
 		SavePending = self.SavePending,
 		HeartbeatPending = self.HeartbeatPending,
 		Mutations = self.MutationId,
+		UncertainCommit = self.PendingCommit ~= nil,
+		LastStorageBytes = self.LastStorageBytes,
 	}
 end
 
@@ -4292,6 +4395,7 @@ function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
 		AutoSaveInterval = configNumber(config.AutoSaveInterval, 30, 10, "AutoSaveInterval"),
 		AutoSaveJitter = configNumber(config.AutoSaveJitter, 0, 0, "AutoSaveJitter", false, 0.5),
 		AutoSaveRetryInterval = configNumber(config.AutoSaveRetryInterval, 5, 1, "AutoSaveRetryInterval", false, 60),
+		MaxBackgroundWorkers = configNumber(config.MaxBackgroundWorkers, 8, 1, "MaxBackgroundWorkers", true, 64),
 		DirectChangeScanInterval = configNumber(config.DirectChangeScanInterval, 1, 1, "DirectChangeScanInterval", false, 30),
 		SearchAllCodecs = config.SearchAllCodecs == true,
 		LockTimeout = lockTimeout,
@@ -4349,6 +4453,7 @@ function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
 	self.SessionByPlayer = {}
 	self.OpenLocks = {}
 	self.OpenInFlight = 0
+	self.BackgroundInFlight = 0
 	self.Events = {}
 	self.HandoffWakeGeneration = {}
 	self.Performance = {}
@@ -4387,6 +4492,8 @@ function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
 		Mutations = 0,
 		NoopMutations = 0,
 		SavesCoalesced = 0,
+		RecoveredCommits = 0,
+		UncertainCommits = 0,
 		Transactions = 0,
 		Rollbacks = 0,
 		Heartbeats = 0,
