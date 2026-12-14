@@ -211,6 +211,10 @@ Transaction IDs must uniquely identify one operation and remain stable across re
 
 Use `AdaptiveAutoSave = true` for high mutation rates. It only advances deadlines; it never postpones a dirty save. Set `CompressionCacheSaves = 3` only with adaptive, legacy exhaustive search (`SearchAllCodecs = true`, `CompressionStrategy = "smallest"`, modern compression disabled). It re-encodes every current record, periodically exhaustively checks candidates, and falls back if the cached candidate fails or loses to raw storage. Size-first optimality is not guaranteed between refreshes. Keep the cache disabled if every write must search all candidates.
 
+## Live acceptance tests
+
+See [live multi-server test instructions](docs/LIVE-TESTS.md). The new server test is disabled unless its explicit attributes are configured. Never run against production data.
+
 ## Validation
 
 ```bash
