@@ -285,6 +285,16 @@ export type StorageForecast = {
 	PackedIntegerValueBits: number?,
 }
 
+export type RecordDiagnostic = {
+	State: "missing" | "valid" | "invalid",
+	Error: string?,
+	StorageBytes: number?,
+	Revision: number?,
+	SchemaVersion: number?,
+	Locked: boolean?,
+	Codec: number?,
+}
+
 export type Store<T> = {
 	Config: StoreConfig<T>,
 	OpenAsync: (self: Store<T>, key: string | number, context: OpenContext?) -> (Session<T>?, string?),
@@ -293,6 +303,7 @@ export type Store<T> = {
 	StartPlayerSessionAsync: (self: Store<T>, player: Player) -> (Session<T>?, string?),
 	GetProfile: (self: Store<T>, keyOrPlayer: string | number | Player) -> Session<T>?,
 	PeekAsync: (self: Store<T>, key: string | number) -> (T?, {[string]: any} | string?),
+	InspectRecordAsync: (self: Store<T>, key: string | number) -> (RecordDiagnostic?, string?),
 	GetSession: (self: Store<T>, keyOrPlayer: string | number | Player) -> Session<T>?,
 	WaitForSession: (self: Store<T>, keyOrPlayer: string | number | Player, timeout: number?) -> (Session<T>?, string?),
 	SaveAsync: (self: Store<T>, session: Session<T>, priority: SavePriority?) -> (boolean, string?),
@@ -2149,6 +2160,35 @@ function NexusDataStore:PreviewRestoreAsync(key: string | number, version: strin
 	}
 end
 
+-- Read-only record diagnostics. No migration, reconciliation, repair or writes.
+function NexusDataStore:_InspectRawRecord(raw: any): RecordDiagnostic
+	if raw == nil then return {State = "missing"} end
+	local ok, decoded, reason = pcall(self._DecodeRecord, self, raw)
+	local sizeOK, size = pcall(function() return #HttpService:JSONEncode(raw) end)
+	local bytes = if sizeOK then size else nil
+	local codec = if typeof(raw) == "table" and raw.Compressed == true then tonumber(raw.Codec) else nil
+	if not ok or not decoded then
+		return {State = "invalid", Error = if ok then reason or "DECODE_FAILED" else "DECODE_EXCEPTION", StorageBytes = bytes, Codec = codec}
+	end
+	local state = {Nodes = 0, Bytes = 0, Seen = {}}
+	local valid, err = validateSerializable(decoded.Data, state, "$", self.Config.MaxDepth, self.Config.MaxDataNodes, 0)
+	if not valid then return {State = "invalid", Error = err, StorageBytes = bytes, Codec = codec} end
+	return {State = "valid", StorageBytes = bytes, Codec = codec, Revision = decoded.Revision, SchemaVersion = decoded.SchemaVersion, Locked = self:_LockIsActive(decoded.Lock)}
+end
+
+function NexusDataStore:InspectRecordAsync(key: string | number): (RecordDiagnostic?, string?)
+	if self.Closed then return nil, "STORE_CLOSED" end
+	local keyOK, normalizedKey = pcall(normalizeDataKey, key, self.Config.KeyPrefix)
+	if not keyOK then return nil, "INVALID_DATA_KEY" end
+	local ok, raw = self:_Retry(function()
+		local options = Instance.new("DataStoreGetOptions")
+		options.UseCache = false
+		return self.DataStore:GetAsync(normalizedKey, options)
+	end, REQUEST_GET, now() + self.Config.LoadTimeout, "INSPECT_TIMEOUT")
+	if not ok then return nil, tostring(raw) end
+	return self:_InspectRawRecord(raw)
+end
+
 function NexusDataStore:PeekAsync(key: string | number): (Data?, {[string]: any} | string?)
 	if self.Closed then
 		return nil, "STORE_CLOSED"
@@ -3085,32 +3125,27 @@ function NexusDataStore:CloseAsync(timeout: number?): (boolean, string?)
 	for _, session in pairs(self.Sessions) do
 		table.insert(sessions, session)
 	end
-	local firstError
-	if self.Config.EnableSoftShutdown then
-		-- Bound total shutdown time; parallel per-key updates are independent.
-		local remaining = 0
-		for _, session in ipairs(sessions) do
-			if session:IsActive() then
-				remaining += 1
-				task.spawn(function()
+	local firstError: string? = nil
+	local index = 1
+	local pending = math.min(self.Config.MaxBackgroundWorkers or 8, #sessions)
+	for _ = 1, pending do
+		task.spawn(function()
+			while now() < deadline do
+				local slot = index
+				index += 1
+				if slot > #sessions then break end
+				local session = sessions[slot]
+				if session:IsActive() then
 					local ran, ok, err = pcall(self.ReleaseAsync, self, session)
-					if not ran or not ok then
-						firstError = firstError or (ran and tostring(err) or "RELEASE_EXCEPTION:" .. tostring(ok))
-					end
-					remaining -= 1
-				end)
+					if not ran then firstError = firstError or "RELEASE_EXCEPTION:" .. tostring(ok)
+					elseif not ok then firstError = firstError or err or "RELEASE_FAILED" end
+				end
 			end
-		end
-		while remaining > 0 and now() < deadline do task.wait(0.03) end
-		if remaining > 0 then firstError = firstError or "CLOSE_TIMEOUT" end
-	else
-		for _, session in ipairs(sessions) do
-			if now() >= deadline then firstError = firstError or "CLOSE_TIMEOUT"; break end
-			local ran, ok, err = pcall(self.ReleaseAsync, self, session)
-			if not ran then firstError = firstError or "RELEASE_EXCEPTION:" .. tostring(ok)
-			elseif not ok then firstError = firstError or err or "RELEASE_FAILED" end
-		end
+			pending -= 1
+		end)
 	end
+	while pending > 0 and now() < deadline do task.wait(0.03) end
+	if pending > 0 or index <= #sessions then firstError = firstError or "CLOSE_TIMEOUT" end
 	-- Do not permanently stop heartbeats/saves while any active session
 	-- remains unreleased. Leave the store open so callers can retry CloseAsync.
 	for _, session in pairs(self.Sessions) do

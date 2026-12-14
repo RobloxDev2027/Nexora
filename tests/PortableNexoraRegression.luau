@@ -218,4 +218,16 @@ nexoraTest("Recurring jitter stays within configured durability window", functio
 	end
 end)
 
+
+nexoraTest("Read-only diagnostics distinguish missing, malformed and valid records", function()
+	local session, store = recoveryFixture()
+	assert(store:_InspectRawRecord(nil).State == "missing")
+	assert(store:_InspectRawRecord("bad").State == "invalid")
+	local record = store:_BuildNewRecord(session:GetDataSnapshot())
+	local report = store:_InspectRawRecord(record)
+	assert(report.State == "valid" and report.Revision == 0 and report.Locked == false)
+	record.Data.Coins = math.huge
+	assert(store:_InspectRawRecord(record).State == "invalid")
+end)
+
 print("Nexora focused regressions passed:", nexoraPassed)

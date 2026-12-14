@@ -147,6 +147,8 @@ Read-only template checks remove discarded reconciliation clones; reconciliation
 - Bound background work with `MaxBackgroundWorkers` (default 8, range 1–64). Overdue heartbeat deadlines take precedence over ordinary queued saves. Failed heartbeats back off, and autosave jitter is reapplied after saves.
 - Reject unsafe revision overflow; check for direct writes during final release even when direct-change detection is disabled.
 - `GetStatus()` now exposes `UncertainCommit` and optional `LastStorageBytes` (most recent measured successful encoding; absent when unavailable), and store metrics expose background workers and recovered/uncertain commits.
+- Bounded concurrent shutdown releases apply to both regular and soft shutdown paths. A timeout reports failure rather than claiming every profile was saved.
+- `InspectRecordAsync(key)` performs an uncached, read-only structural/codec diagnostic and distinguishes missing, valid, and invalid records from backend read errors. It does not confirm schema compatibility or repair anything.
 - Studio-only `MockMode = true` uses a separate in-memory backend per store, does not access live DataStore keys, and supports basic open/save/peek/release. Disable cross-server events, handoff, soft shutdown, auto restart, and ordered stores in mock mode. Version history is unsupported; mock data vanishes on restart. It is not a distributed-backend simulator.
 
 If an ambiguous release is reported, stop writing to the profile and retry `ReleaseAsync`. Do not treat `COMMIT_UNCERTAIN` as success. Direct table writes bypass lifecycle guards; prefer controlled APIs. A successful save does not imply that mutations made while the write yielded were persisted.
