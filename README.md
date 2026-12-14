@@ -2,7 +2,7 @@
 
 **Typed, session-aware Roblox DataStore persistence.** Built for safe player progression, efficient autosaving, lossless compression and recovery.
 
-![Version](https://img.shields.io/badge/version-1.1.0--candidate-blue) ![Luau](https://img.shields.io/badge/Luau-strict-00a2ff) ![Record](https://img.shields.io/badge/record-700-informational)
+![Version](https://img.shields.io/badge/version-1.2.0--candidate-blue) ![Luau](https://img.shields.io/badge/Luau-strict-00a2ff) ![Record](https://img.shields.io/badge/record-700-informational)
 
 > **Release candidate.** Compilation, portable behavioral tests and Roblox test-universe testing are distinct. Do not deploy to production data until validated. No claim of market-leading performance is made without comparative measurements.
 
@@ -43,6 +43,7 @@ local Store = Nexora.new({
     AutoSaveInterval = 30,
     AutoSaveJitter = 0.15,
     AutoSaveRetryInterval = 5,
+    MaxBackgroundWorkers = 8,
     DirectChangeScanInterval = 1,
     DetectDirectChanges = true,
     ValidateOnWrite = true,
@@ -139,6 +140,16 @@ Keep Name, Scope, KeyPrefix, PlayerKey, schema version, template and codec modul
 ## 1.1.0 changes
 
 Read-only template checks remove discarded reconciliation clones; reconciliation uses one root clone rather than cloning every nested branch. Optional exhaustive supported-codec search, exact candidate measurement, skipped redundant Base64 conversion, staggered initial autosave, shorter failed/deferred-save scheduling, release fences, typed aliases, persisted receipt proof, and guards for missing/replaced ledgers and yielding grants.
+
+## 1.2.0 reliability and performance
+
+- Recover uncertain commits from an uncached record before issuing a new commit ID; fence unresolved releases and preserve newer in-memory edits.
+- Bound background work with `MaxBackgroundWorkers` (default 8, range 1–64). Overdue heartbeat deadlines take precedence over ordinary queued saves. Failed heartbeats back off, and autosave jitter is reapplied after saves.
+- Reject unsafe revision overflow; check for direct writes during final release even when direct-change detection is disabled.
+- `GetStatus()` now exposes `UncertainCommit` and optional `LastStorageBytes` (most recent measured successful encoding; absent when unavailable), and store metrics expose background workers and recovered/uncertain commits.
+- Studio-only `MockMode = true` uses a separate in-memory backend per store, does not access live DataStore keys, and supports basic open/save/peek/release. Disable cross-server events, handoff, soft shutdown, auto restart, and ordered stores in mock mode. Version history is unsupported; mock data vanishes on restart. It is not a distributed-backend simulator.
+
+If an ambiguous release is reported, stop writing to the profile and retry `ReleaseAsync`. Do not treat `COMMIT_UNCERTAIN` as success. Direct table writes bypass lifecycle guards; prefer controlled APIs. A successful save does not imply that mutations made while the write yielded were persisted.
 
 ## Validation
 

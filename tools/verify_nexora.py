@@ -3,9 +3,10 @@ import hashlib
 root = Path(__file__).resolve().parents[1]
 s = (root / "DataStore.lua").read_text(encoding="utf-8")
 checks = [
-    '--!strict', 'NexusDataStore.Version = "1.1.0"', 'local RECORD_FORMAT = 700',
+    '--!strict', 'NexusDataStore.Version = "1.2.0"', 'local RECORD_FORMAT = 700',
     'local MODERN_CODEC = 250', 'NexusDataStore:v7:', 'NexusDataStoreRestart_',
     'function Session:IsPersisted(', 'SearchAllCodecs', 'AutoSaveRetryInterval',
+    'function NexusDataStore:_RecoverPendingCommit(', 'MaxBackgroundWorkers', 'MockMode',
     'reconcileTemplate(data, self.Template, true, self.Config.Strict, true)',
 ]
 for needle in checks:

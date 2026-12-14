@@ -2622,9 +2622,10 @@ function NexusDataStore:_BackgroundStep(currentTime: number)
 	local due = {}
 	for _, session in pairs(self.Sessions) do
 		if session:IsActive() and not session.Releasing then
-			if self.Config.DetectDirectChanges and not session.Dirty and currentTime >= (session.NextDirectScanAt or 0) then
+			if self.Config.DetectDirectChanges and not session.Dirty and (currentTime >= (session.NextDirectScanAt or 0) or (self.Config.AutoSave and currentTime >= session.NextAutoSaveAt and session.DirectScanCoveredDue ~= session.NextAutoSaveAt)) then
 				session.NextDirectScanAt = currentTime + (self.Config.DirectChangeScanInterval or 1)
 				self:_DetectDirectChanges(session)
+				if not session.Dirty and self.Config.AutoSave and currentTime >= session.NextAutoSaveAt then session.DirectScanCoveredDue = session.NextAutoSaveAt end
 			end
 			if session:IsActive() and not session.Releasing and not session.CommitBusy and not session.SavePending and not session.HeartbeatPending then
 				local heartbeatDue = session.LastHeartbeatAt + self.Config.HeartbeatInterval
@@ -2632,15 +2633,18 @@ function NexusDataStore:_BackgroundStep(currentTime: number)
 				local uncertainRelease = session.PendingCommit and session.PendingCommit.Release
 				if uncertainRelease then
 					if currentTime >= (session.NextRecoveryAt or 0) then
-						due[#due + 1] = {Session = session, Kind = "release", Deadline = heartbeatDue}
+						due[#due + 1] = {Session = session, Kind = "release", Deadline = heartbeatDue, Urgent = currentTime >= heartbeatDue}
 					end
 				elseif saveDue or (currentTime >= heartbeatDue and currentTime >= (session.NextHeartbeatAttemptAt or 0)) then
-					due[#due + 1] = {Session = session, Kind = if saveDue then "save" else "heartbeat", Deadline = math.min(heartbeatDue, if saveDue then session.NextAutoSaveAt else heartbeatDue)}
+					due[#due + 1] = {Session = session, Kind = if saveDue then "save" else "heartbeat", Deadline = if currentTime >= heartbeatDue then heartbeatDue else session.NextAutoSaveAt, Urgent = currentTime >= heartbeatDue}
 				end
 			end
 		end
 	end
-	table.sort(due, function(a, b) return a.Deadline < b.Deadline end)
+	table.sort(due, function(a, b)
+		if a.Urgent ~= b.Urgent then return a.Urgent end
+		return a.Deadline < b.Deadline
+	end)
 	local available = (self.Config.MaxBackgroundWorkers or 8) - (self.BackgroundInFlight or 0)
 	for index = 1, math.min(available, #due) do
 		local job = due[index]
