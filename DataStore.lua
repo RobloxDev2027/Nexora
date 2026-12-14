@@ -106,6 +106,15 @@ export type StoreConfig<T> = {
 	AutoSaveJitter: number?,
 	AutoSaveRetryInterval: number?,
 	MaxBackgroundWorkers: number?,
+	AdaptiveAutoSave: boolean?,
+	AutoSaveBurstThreshold: number?,
+	AutoSaveMinInterval: number?,
+	CompressionCacheSaves: number?,
+	MemoryStoreHints: boolean?,
+	ShardingModule: ModuleScript?,
+	ShardStoreName: string?,
+	ShardThresholdBytes: number?,
+	MaxShardedBytes: number?,
 	MockMode: boolean?,
 	DirectChangeScanInterval: number?,
 	SearchAllCodecs: boolean?,
@@ -347,7 +356,7 @@ export type PlayerStoreConfig = StoreConfig<Data>
 export type PlayerSnapshot = Snapshot<Data>
 
 export type NexusDataStoreModule = {
-	new: (config: StoreConfig<Data>) -> Store<Data>,
+	new: <T>(config: StoreConfig<T>) -> Store<T>,
 	Version: string,
 	RecordFormat: number,
 	RequiredCompressionVersion: string,
@@ -372,7 +381,7 @@ local activeSoftShutdownStores = setmetatable({}, {__mode = "k"})
 
 local NexusDataStore: any = {}
 NexusDataStore.__index = NexusDataStore
-NexusDataStore.Version = "1.2.0"
+NexusDataStore.Version = "1.3.0"
 NexusDataStore.RecordFormat = 700
 NexusDataStore.RequiredCompressionVersion = "2.3.0"
 NexusDataStore.ModernCompressionVersion = "2.6.5"
@@ -994,6 +1003,7 @@ local function reconcileTemplate(data: any, template: any, enforceTypes: boolean
 end
 
 local function validateSerializable(value: any, state: any, path: string, maxDepth: number, maxNodes: number, depth: number): (boolean, string?)
+	if state.MaxBytes and state.Bytes > state.MaxBytes then return false, "MAX_DATA_BYTES_EXCEEDED" end
 	if depth > maxDepth then
 		return false, "MAX_DEPTH_EXCEEDED:" .. path
 	end
@@ -1315,7 +1325,7 @@ function NexusDataStore:_RecordEncoding(report: any?)
 end
 
 -- Encodes one v7 record without side effects so it is safe inside a retried UpdateAsync transform.
-function NexusDataStore:_EncodeRecord(record: any): (any?, string?, any?)
+function NexusDataStore:_EncodeRecord(record: any, hint: any?): (any?, string?, any?)
 	-- Lock compaction is a wire-only conversion: never mutate a decoded record
 	-- that the UpdateAsync transform or caller still owns.
 	local storageRecord = record
@@ -1368,6 +1378,15 @@ function NexusDataStore:_EncodeRecord(record: any): (any?, string?, any?)
 		if tonumber(self.CompressionEngine.CompactCodecVersion) == 231 then table.insert(codecModes, "compact") end
 		if tonumber(self.CompressionEngine.PackedCodecVersion) == 232 then table.insert(codecModes, "packed") end
 		if tonumber(self.CompressionEngine.RunLengthCodecVersion) == 233 then table.insert(codecModes, "rle") end
+	end
+	local hintUsed = hint ~= nil and self.Config.SearchAllCodecs and not alwaysCompressed and not self.Config.EnableModernCompression and (self.Config.CompressionCacheSaves or 0) > 0
+	if hintUsed then
+		local supported = false
+		for _, mode in ipairs(codecModes) do if mode == hint.Mode then supported = true; break end end
+		if supported and typeof(hint.Dictionary) == "boolean" then
+			codecModes = {hint.Mode}
+			variants = {hint.Dictionary}
+		else hintUsed = false end
 	end
 	-- A failed optional candidate must not invalidate other encodings of this record.
 	-- Preserve strict refusal when all candidates fail; never silently discard data.
@@ -1429,6 +1448,8 @@ function NexusDataStore:_EncodeRecord(record: any): (any?, string?, any?)
 				bestReport.CompactEncoding = codecMode ~= "legacy"
 				bestReport.BitPackedIntegers = codecMode == "packed" or codecMode == "rle"
 				bestReport.RunLengthEncoding = codecMode == "rle"
+				bestReport.CandidateMode = codecMode
+				bestReport.CandidateHintUsed = hintUsed
 			end
 		end
 	end
@@ -1465,6 +1486,7 @@ function NexusDataStore:_EncodeRecord(record: any): (any?, string?, any?)
 			firstCandidateError = firstCandidateError or ("MODERN_COMPRESSION_FAILED:" .. tostring(modernPacket))
 		end
 	end
+	if hintUsed and (bestEnvelope == nil or bestBytes > self.Config.MaxStoredBytes or bestBytes >= rawBytes) then return self:_EncodeRecord(record, nil) end
 	if bestEnvelope == nil then
 		if not enforceCompressed and rawBytes <= self.Config.MaxStoredBytes then
 			rawReport.SelectionReason = "compression-failed-raw-fallback"
@@ -1632,7 +1654,7 @@ function NexusDataStore:Validate(data: Data): (boolean, string?)
 	if typeof(data) ~= "table" then
 		return false, "ROOT_DATA_MUST_BE_TABLE"
 	end
-	local state = {Nodes = 0, Bytes = 0, Seen = {}}
+	local state = {Nodes = 0, Bytes = 0, Seen = {}, MaxBytes = self.Config.MaxDataBytes}
 	local ok, err = validateSerializable(data, state, "$", self.Config.MaxDepth, self.Config.MaxDataNodes, 0)
 	if not ok then
 		self.Metrics.TypeErrors += 1
@@ -1776,6 +1798,21 @@ function NexusDataStore:_Publish(eventName: string, payload: any)
 end
 
 -- MessagingService is advisory: an owner must still pass the normal release commit.
+-- Advisory wakeups only. Persistent UpdateAsync always decides ownership.
+function NexusDataStore:_ReadReleaseHint(key: string, ownerSessionId: string): boolean
+	if not self.ReleaseHints then return false end
+	local ok, hint = pcall(self.ReleaseHints.GetAsync, self.ReleaseHints, key)
+	return ok and typeof(hint) == "table" and hint.SessionId == ownerSessionId
+end
+
+function NexusDataStore:_PublishReleaseHint(session: any)
+	if not self.ReleaseHints then return end
+	local map, key, id = self.ReleaseHints, session.Key, session.SessionId
+	task.spawn(function()
+		pcall(map.SetAsync, map, key, {SessionId = id}, 30)
+	end)
+end
+
 function NexusDataStore:_PublishHandoffRequest(key: string, ownerJobId: string, ownerSessionId: string)
 	if not self.Config.EnableSessionHandoff or not self.CrossServerSubscription or self.Closing or self.Closed then return end
 	task.spawn(function()
@@ -1878,6 +1915,7 @@ function NexusDataStore:_CreateSession(key: string, record: any, sessionId: stri
 		Active = true,
 		Dirty = false,
 		MutationId = 0,
+		LastSavedMutationId = 0,
 		OpenedAt = now(),
 		LastSaveAt = now(),
 		LastHeartbeatAt = now(),
@@ -2036,7 +2074,9 @@ function NexusDataStore:OpenAsync(key: string | number, context: OpenContext?): 
 				self:_PublishHandoffRequest(normalizedKey, lockedOwner.JobId, lockedOwner.SessionId)
 			end
 			local retryDeadline = now() + math.min(self.Config.SessionLockRetryInterval, remaining)
-			if self.Config.EnableSessionHandoff and self.CrossServerSubscription then
+			if self.ReleaseHints and lockedOwner and self:_ReadReleaseHint(normalizedKey, lockedOwner.SessionId) then
+				task.wait(math.min(0.25, math.max(0, retryDeadline - now())))
+			elseif self.Config.EnableSessionHandoff and self.CrossServerSubscription then
 				while not self.Closing and not self.Closed and (self.HandoffWakeGeneration[normalizedKey] or 0) == wakeGeneration do
 					local waitLeft = retryDeadline - now()
 					if waitLeft <= 0 or (openContext.Player and openContext.Player.Parent ~= Players) then break end
@@ -2351,6 +2391,7 @@ function NexusDataStore:_RecoverPendingCommit(session: any): (boolean, string?)
 		end
 		session.Revision = record.Revision
 		session.LastStorageBytes = nil
+		session.CompressionHint = nil
 		if record.Lock then
 			session.LastHeartbeatAt = now() - math.max(0, unix() - record.Lock.HeartbeatAt)
 		end
@@ -2358,6 +2399,7 @@ function NexusDataStore:_RecoverPendingCommit(session: any): (boolean, string?)
 			-- Use the confirmed backend record, not mutable live state.
 			local snapshot = clone(record.Data)
 			session.LastPersistedSnapshot = snapshot
+			session.LastSavedMutationId = pending.MutationId or session.LastSavedMutationId or 0
 			session.Dirty = not deepEqual(session.Data, snapshot)
 			session.ObservedSnapshot = self.Config.DetectDirectChanges and snapshot or nil
 			session.LastSaveAt = now()
@@ -2434,7 +2476,7 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 		local nextRevision = session.Revision
 		local startTime = commitStartedAt
 		local commitId = HttpService:GenerateGUID(false)
-		session.PendingCommit = {Id = commitId, BaseRevision = session.Revision, Release = release, PersistData = persistData}
+		session.PendingCommit = {Id = commitId, BaseRevision = session.Revision, Release = release, PersistData = persistData, MutationId = mutationIdAtStart}
 		local encodeReport
 
 		local success, result = self:_Retry(function()
@@ -2487,7 +2529,9 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 					self:_LockRecord(record, session.SessionId)
 				end
 				record.LastCommitId = commitId
-				local encoded, encodeErr, currentReport = self:_EncodeRecord(record)
+				local hint = session.CompressionHint
+				if hint and (hint.Remaining <= 0 or math.abs(hint.Bytes - (session.LastStorageBytes or 0)) > hint.Bytes * 0.5) then hint = nil end
+				local encoded, encodeErr, currentReport = self:_EncodeRecord(record, hint)
 				if encoded == nil then
 					saveError = encodeErr
 					return nil
@@ -2522,7 +2566,13 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 			return false, saveError
 		end
 		session.PendingCommit = nil
-		if encodeReport and finiteNumber(encodeReport.StorageBytes) then session.LastStorageBytes = encodeReport.StorageBytes end
+		if encodeReport and finiteNumber(encodeReport.StorageBytes) then
+			session.LastStorageBytes = encodeReport.StorageBytes
+			if (self.Config.CompressionCacheSaves or 0) > 0 and encodeReport.CandidateMode and encodeReport.PersistedCompressed then
+				local remaining = if encodeReport.CandidateHintUsed and session.CompressionHint then session.CompressionHint.Remaining - 1 else self.Config.CompressionCacheSaves
+				session.CompressionHint = {Mode = encodeReport.CandidateMode, Dictionary = encodeReport.DictionaryEnabled, Remaining = remaining, Bytes = encodeReport.StorageBytes}
+			else session.CompressionHint = nil end
+		else session.CompressionHint = nil end
 		self:_RecordEncoding(encodeReport)
 		session.Revision = nextRevision
 		session.LastHeartbeatAt = now()
@@ -2531,6 +2581,7 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 			session.LastSaveAt = now()
 			session.NextAutoSaveAt = self:_NextSaveAt(session.LastSaveAt)
 			session.LastPersistedSnapshot = snapshot
+			session.LastSavedMutationId = mutationIdAtStart
 			-- Controlled mutations increment MutationId, which is much cheaper to test
 			-- than a deep comparison. Only fall back to deepEqual when direct table edits
 			-- are enabled and no tracked mutation occurred during the request.
@@ -2540,6 +2591,7 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 			end
 			if changedDuringCommit then
 				session.Dirty = true
+				session:_ScheduleDirtySave()
 				if self.Config.DetectDirectChanges then
 					local observedOK, observed = pcall(clone, session.Data)
 					session.ObservedSnapshot = if observedOK then observed else snapshot
@@ -2653,6 +2705,7 @@ function NexusDataStore:ReleaseAsync(session: any): (boolean, string?)
 	session.Releasing = false
 	self:_UnregisterSession(session)
 	self.Metrics.Released += 1
+	self:_PublishReleaseHint(session)
 	self:_Fire("Released", session)
 	self:_Publish("Released", {Key = session.Key, Revision = session.Revision})
 	return true
@@ -3890,6 +3943,14 @@ function Session:_EmitChange(path: {PathKey}?, newValue: any, oldValue: any)
 	if self.Store.Events.Changed then self.Store:_Fire("Changed", self, path and clone(path) or nil, clone(newValue), clone(oldValue)) end
 end
 
+function Session:_ScheduleDirtySave()
+	local config = self.Store.Config
+	if not config.AdaptiveAutoSave or not config.AutoSave then return end
+	if self.MutationId - (self.LastSavedMutationId or 0) >= config.AutoSaveBurstThreshold then
+		self.NextAutoSaveAt = math.min(self.NextAutoSaveAt, now() + config.AutoSaveMinInterval)
+	end
+end
+
 function Session:_CommitDraft(draft: any, path: {PathKey}?, oldValue: any, newValue: any): (boolean, string?)
 	local mutable, mutableErr = self:_CanMutate()
 	if not mutable then
@@ -3928,6 +3989,7 @@ function Session:_CommitDraft(draft: any, path: {PathKey}?, oldValue: any, newVa
 	self.Data = draft
 	self.Dirty = true
 	self.MutationId += 1
+	self:_ScheduleDirtySave()
 	self.ObservedSnapshot = observed
 	self.Store.Metrics.Mutations += 1
 	local journalLimit = self.Store.Config.ChangeJournalLimit
@@ -4003,7 +4065,8 @@ function Session:Set(path: Path, value: any): (boolean, string?)
 	end
 	local draft, parent, previous, err = draftAt(self.Data, keys)
 	if draft == nil then return false, err end
-	local nextValue = clone(value)
+	local cloned, nextValue = pcall(clone, value)
+	if not cloned then return false, "INVALID_MUTATION_VALUE:" .. tostring(nextValue) end
 	parent[keys[#keys]] = nextValue
 	return self:_CommitDraft(draft, keys, previous, nextValue)
 end
@@ -4400,7 +4463,7 @@ function Session:GetStats()
 end
 
 -- Creates a v7 store, validates configuration and codec compatibility, and starts lifecycle/background handlers.
-function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
+function NexusDataStore.new<T>(config: StoreConfig<T>): Store<T>
 	assert(typeof(config) == "table", "Configuration table required")
 	assert(typeof(config.Name) == "string" and #config.Name > 0 and #config.Name <= 50, "Name must be 1-50 bytes")
 	assert(typeof(config.Template) == "table", "Template must be a table")
@@ -4443,10 +4506,19 @@ function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
 	assert(config.KeyPrefix == nil or typeof(config.KeyPrefix) == "string", "KeyPrefix must be a string")
 	assert(config.CompressionModule == nil or (typeof(config.CompressionModule) == "Instance" and config.CompressionModule:IsA("ModuleScript")), "CompressionModule must be a ModuleScript")
 	assert(config.SchemaVersion == nil or (safeInteger(config.SchemaVersion) and config.SchemaVersion >= 1), "SchemaVersion must be a positive safe integer")
+	assert(config.AdaptiveAutoSave == nil or typeof(config.AdaptiveAutoSave) == "boolean", "AdaptiveAutoSave must be boolean")
+	assert(config.MemoryStoreHints == nil or typeof(config.MemoryStoreHints) == "boolean", "MemoryStoreHints must be boolean")
+	assert(config.ShardingModule == nil or (typeof(config.ShardingModule) == "Instance" and config.ShardingModule:IsA("ModuleScript")), "ShardingModule must be a ModuleScript")
+	assert((config.ShardingModule == nil) == (config.ShardStoreName == nil), "ShardingModule and ShardStoreName must be supplied together")
+	if config.ShardingModule then
+		assert(typeof(config.ShardStoreName) == "string" and #config.ShardStoreName >= 1 and #config.ShardStoreName <= 50 and config.ShardStoreName ~= config.Name, "ShardStoreName must be a distinct valid DataStore")
+		assert(config.CompressionTransport == "base64" and config.ForceCompressedBuffer ~= true, "Sharding requires base64 compression transport")
+		assert(not config.MockMode, "Use standalone sharding fixtures for mock tests")
+	end
 	assert(config.MockMode == nil or typeof(config.MockMode) == "boolean", "MockMode must be a boolean")
 	if config.MockMode then
 		assert(RunService:IsStudio(), "MockMode is Studio-only")
-		assert(not config.EnableCrossServerEvents and not config.EnableSessionHandoff and not config.EnableSoftShutdown and not config.AutoRestartOnPublish, "MockMode does not support cross-server coordination")
+		assert(not config.EnableCrossServerEvents and not config.EnableSessionHandoff and not config.EnableSoftShutdown and not config.AutoRestartOnPublish and not config.MemoryStoreHints, "MockMode does not support cross-server coordination")
 		assert(config.OrderedDataStores == nil or next(config.OrderedDataStores) == nil, "MockMode does not support ordered stores")
 	end
 	assert(config.SearchAllCodecs == nil or typeof(config.SearchAllCodecs) == "boolean", "SearchAllCodecs must be a boolean")
@@ -4496,6 +4568,14 @@ function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
 		AutoSaveJitter = configNumber(config.AutoSaveJitter, 0, 0, "AutoSaveJitter", false, 0.5),
 		AutoSaveRetryInterval = configNumber(config.AutoSaveRetryInterval, 5, 1, "AutoSaveRetryInterval", false, 60),
 		MaxBackgroundWorkers = configNumber(config.MaxBackgroundWorkers, 8, 1, "MaxBackgroundWorkers", true, 64),
+		AdaptiveAutoSave = config.AdaptiveAutoSave == true,
+		AutoSaveBurstThreshold = configNumber(config.AutoSaveBurstThreshold, 100, 1, "AutoSaveBurstThreshold", true, 1000000),
+		AutoSaveMinInterval = configNumber(config.AutoSaveMinInterval, 10, 5, "AutoSaveMinInterval"),
+		CompressionCacheSaves = configNumber(config.CompressionCacheSaves, 0, 0, "CompressionCacheSaves", true, 20),
+		MemoryStoreHints = config.MemoryStoreHints == true,
+		ShardStoreName = config.ShardStoreName,
+		ShardThresholdBytes = configNumber(config.ShardThresholdBytes, 3500000, 1000, "ShardThresholdBytes", true, 3900000),
+		MaxShardedBytes = configNumber(config.MaxShardedBytes, 16000000, 3900000, "MaxShardedBytes", true, 32000000),
 		DirectChangeScanInterval = configNumber(config.DirectChangeScanInterval, 1, 1, "DirectChangeScanInterval", false, 30),
 		SearchAllCodecs = config.SearchAllCodecs == true,
 		LockTimeout = lockTimeout,
@@ -4515,7 +4595,7 @@ function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
 		SaveTimeout = configNumber(config.SaveTimeout, 30, 5, "SaveTimeout"),
 		MaxDataNodes = configNumber(config.MaxDataNodes, 50000, 100, "MaxDataNodes", true),
 		MaxDataBytes = configNumber(config.MaxDataBytes, 3900000, 1000, "MaxDataBytes", true),
-		MaxStoredBytes = configNumber(config.MaxStoredBytes, 3900000, 1000, "MaxStoredBytes", true, 3900000),
+		MaxStoredBytes = configNumber(config.MaxStoredBytes, if config.ShardingModule then (config.MaxShardedBytes or 16000000) else 3900000, 1000, "MaxStoredBytes", true, if config.ShardingModule then (config.MaxShardedBytes or 16000000) else 3900000),
 		MaxDepth = configNumber(config.MaxDepth, 64, 8, "MaxDepth", true),
 		MaxSnapshots = configNumber(config.MaxSnapshots, 10, 1, "MaxSnapshots", true),
 		KeyPrefix = config.KeyPrefix or "",
@@ -4534,6 +4614,8 @@ function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
 		Debug = config.Debug == true,
 	}
 	assert(self.Config.SoftShutdownFreezeSeconds <= self.Config.SoftShutdownPreSaveSeconds, "SoftShutdownFreezeSeconds must not exceed SoftShutdownPreSaveSeconds")
+	assert(not self.Config.AdaptiveAutoSave or self.Config.AutoSaveMinInterval <= self.Config.AutoSaveInterval, "AutoSaveMinInterval must not exceed AutoSaveInterval")
+	assert(self.Config.CompressionCacheSaves == 0 or (self.Config.SearchAllCodecs and self.Config.CompressionPolicy ~= "always-smallest" and not self.Config.EnableModernCompression), "CompressionCacheSaves requires adaptive legacy exhaustive search")
 	if self.Config.CompressionOptions.MaxDepth == nil then
 		self.Config.CompressionOptions.MaxDepth = self.Config.MaxDepth + 8
 	end
@@ -4548,6 +4630,17 @@ function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
 	self.Schema = config.Schema and clone(config.Schema) or nil
 	self.SchemaVersion = self.Config.SchemaVersion
 	self.DataStore = if self.Config.MockMode then NexusDataStore._CreateMockBackend() else DataStoreService:GetDataStore(self.Config.Name, self.Config.Scope)
+	if config.ShardingModule then
+		local Sharding = require(config.ShardingModule)
+		local chunks = DataStoreService:GetDataStore(self.Config.ShardStoreName, self.Config.Scope)
+		self.DataStore = Sharding.new(self.DataStore, chunks, {ThresholdBytes = self.Config.ShardThresholdBytes, MaxBytes = self.Config.MaxStoredBytes, WaitForBudget = function() return self:_WaitForBudgets(REQUEST_STANDARD_UPDATE) end})
+	end
+	if self.Config.MemoryStoreHints then
+		local ok, map = pcall(function()
+			return game:GetService("MemoryStoreService"):GetHashMap("NexoraHint:" .. tostring(#self.Config.Name) .. ":" .. self.Config.Name .. ":" .. self.Config.Scope)
+		end)
+		if ok then self.ReleaseHints = map end
+	end
 	self.JobId = game.JobId ~= "" and game.JobId or HttpService:GenerateGUID(false)
 	self.Sessions = {}
 	self.SessionById = {}
@@ -4706,7 +4799,7 @@ function NexusDataStore.new(config: StoreConfig<Data>): Store<Data>
 	if self.Config.AutoPlayerLifecycle or self.Config.EnableSoftShutdown then
 		self:AttachPlayerLifecycle()
 	end
-	return self :: Store<Data>
+	return self :: Store<T>
 end
 
 NexusDataStore.StartSessionAsync = NexusDataStore.OpenAsync
