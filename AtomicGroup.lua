@@ -79,7 +79,14 @@ function AtomicGroup.new<T>(backend: any, config: Config<T>): Group<T>
 end
 
 local function validRecord(record: any): boolean
-	return typeof(record) == "table" and record.GroupFormat == 1 and typeof(record.Members) == "table" and typeof(record.Receipts) == "table"
+	if typeof(record) ~= "table" or record.GroupFormat ~= 1 or typeof(record.Members) ~= "table" or typeof(record.Receipts) ~= "table" then return false end
+	for id, member in pairs(record.Members) do
+		if not identifier(id, 128) or typeof(member) ~= "table" then return false end
+	end
+	for id, signature in pairs(record.Receipts) do
+		if not identifier(id, 128) or typeof(signature) ~= "string" or #signature == 0 then return false end
+	end
+	return true
 end
 
 function AtomicGroup:ReadAsync(key: string): (any?, string?)
@@ -113,7 +120,7 @@ function AtomicGroup:TransactAsync(key: string, transactionId: string, participa
 	end
 	local ok, result = pcall(self.Backend.UpdateAsync, self.Backend, key, function(old, keyInfo)
 		outcome = "TRANSACTION_UNCONFIRMED"
-		local record = old or {GroupFormat = 1, Members = {}, Receipts = {}}
+		local record = if old == nil then {GroupFormat = 1, Members = {}, Receipts = {}} else old
 		if not validRecord(record) then outcome = "INVALID_GROUP_RECORD"; return nil end
 		if record.Receipts[transactionId] ~= nil then
 			outcome = if committed(record) then "already_committed" else "TRANSACTION_ID_CONFLICT"
@@ -121,7 +128,14 @@ function AtomicGroup:TransactAsync(key: string, transactionId: string, participa
 		end
 		if count(record.Receipts) >= self.MaxReceipts then outcome = "RECEIPT_LIMIT_REACHED"; return nil end
 		local draft = {}
-		for _, id in ipairs(ids) do draft[id] = clone(record.Members[id] or self.Template) end
+		for _, id in ipairs(ids) do
+			local member = record.Members[id]
+			if member ~= nil then
+				local valid, accepted = run(self.Validate, clone(member))
+				if not valid or accepted ~= true then outcome = "INVALID_STORED_MEMBER"; return nil end
+			end
+			draft[id] = clone(if member == nil then self.Template else member)
+		end
 		local ran, decision = run(callback, draft)
 		if not ran then outcome = "TRANSACTION_CALLBACK_FAILED:" .. tostring(decision); return nil end
 		if decision ~= true then outcome = "TRANSACTION_CANCELLED"; return nil end

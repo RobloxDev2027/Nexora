@@ -2114,7 +2114,7 @@ function NexusDataStore:OpenAsync(key: string | number, context: OpenContext?): 
 			end
 			finalRecord = decoded
 		end
-		if not self:_OwnsRecord(finalRecord, {SessionId = sessionId}) then
+		if not self:_OwnsRecord(finalRecord, {SessionId = sessionId}) or not self:_LockIsActive(finalRecord.Lock) then
 			self.Metrics.LoadsFailed += 1
 			return nil, "SESSION_ACQUIRE_OWNERSHIP_FAILED"
 		end
@@ -4633,7 +4633,14 @@ function NexusDataStore.new<T>(config: StoreConfig<T>): Store<T>
 	if config.ShardingModule then
 		local Sharding = require(config.ShardingModule)
 		local chunks = DataStoreService:GetDataStore(self.Config.ShardStoreName, self.Config.Scope)
-		self.DataStore = Sharding.new(self.DataStore, chunks, {ThresholdBytes = math.min(self.Config.ShardThresholdBytes, self.Config.MaxStoredBytes), MaxBytes = self.Config.MaxStoredBytes, WaitForBudget = function() return self:_WaitForBudgets(REQUEST_STANDARD_UPDATE) end})
+		self.DataStore = Sharding.new(self.DataStore, chunks, {ThresholdBytes = math.min(self.Config.ShardThresholdBytes, self.Config.MaxStoredBytes), MaxBytes = self.Config.MaxStoredBytes, WaitForBudget = function() return self:_WaitForBudgets(REQUEST_STANDARD_UPDATE) end,
+			PublishFence = function(value)
+				local record, err = self:_DecodeRecord(value)
+				assert(record, tostring(err))
+				local expiresAt = if record.Lock then record.Lock.ExpiresAt else nil
+				return function() return expiresAt == nil or unix() < expiresAt end
+			end,
+		})
 	end
 	if self.Config.MemoryStoreHints then
 		local ok, map = pcall(function()

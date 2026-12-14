@@ -15,6 +15,7 @@ export type Config = {
 	ChunkBytes: number?,
 	Attempts: number?,
 	WaitForBudget: (() -> boolean)?,
+	PublishFence: ((any) -> (() -> boolean)?)?,
 	Serialize: ((any) -> string)?,
 	Deserialize: ((string) -> any)?,
 	Hash: ((string) -> string)?,
@@ -88,6 +89,7 @@ function Sharding.new(root: any, chunks: any, config: Config?): any
 		ChunkBytes = numberOption(options.ChunkBytes, 500000, 8, 500000),
 		Attempts = numberOption(options.Attempts, 4, 1, 12),
 		WaitForBudget = options.WaitForBudget,
+		PublishFence = options.PublishFence,
 		Serialize = options.Serialize or function(value) return HttpService:JSONEncode(value) end,
 		Deserialize = options.Deserialize or function(value) return HttpService:JSONDecode(value) end,
 		Hash = options.Hash or defaultHash,
@@ -185,12 +187,14 @@ function Sharding:UpdateAsync(key: string, transform: (any, any) -> (any, any?, 
 		if not ok then error(tostring(value)) end
 		if coroutine.status(thread) ~= "dead" then coroutine.close(thread); error("SHARD_TRANSFORM_YIELDED") end
 		if value == nil then return nil end
+		local fence = if self.PublishFence then self.PublishFence(value) else nil
 		local staged = self:_Stage(value)
 		self:_Budget()
 		local accepted = false
 		local result = self.Root:UpdateAsync(key, function(current, currentInfo)
 			accepted = false
 			if not equal(current, before) or not infoEqual(currentInfo, beforeInfo) then return nil end
+			if fence and not fence() then error("SHARD_PUBLICATION_LEASE_EXPIRED") end
 			accepted = true
 			return staged, userIds, metadata
 		end)

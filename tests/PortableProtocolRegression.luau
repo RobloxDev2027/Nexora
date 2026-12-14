@@ -170,4 +170,22 @@ protocolTest("Atomic transaction recovers lost acknowledgement", function()
 	assert(data.A.Coins == 75 and data.B.Coins == 125)
 end)
 
+protocolTest("Corrupt group members are never silently reset", function()
+	local group, _, records = groupFixture()
+	records.group = {GroupFormat = 1, Members = {A = false}, Receipts = {}}
+	assert(not group:TransactAsync("group", "tx-corrupt", {"A", "B"}, transfer))
+	assert(records.group.Members.A == false and records.group.Members.B == nil)
+	records.group = false
+	assert(not group:TransactAsync("group", "tx-corrupt", {"A", "B"}, transfer))
+	assert(records.group == false)
+end)
+
+protocolTest("Expired staged lease cannot publish its root", function()
+	local adapter, _, records = shardFixture()
+	adapter:UpdateAsync("a", function() return {Text = "old"} end)
+	adapter.PublishFence = function() return function() return false end end
+	assert(not pcall(function() adapter:UpdateAsync("a", function() return {Text = string.rep("x", 40)} end) end))
+	assert(records.a.Text == "old")
+end)
+
 print("Nexora protocol regressions passed:", protocolPassed)
