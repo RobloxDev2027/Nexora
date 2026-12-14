@@ -145,6 +145,7 @@ Read-only template checks remove discarded reconciliation clones; reconciliation
 
 - Recover uncertain commits from an uncached record before issuing a new commit ID; fence unresolved releases and preserve newer in-memory edits.
 - Bound background work with `MaxBackgroundWorkers` (default 8, range 1–64). Overdue heartbeat deadlines take precedence over ordinary queued saves. Failed heartbeats back off, and autosave jitter is reapplied after saves.
+- Schema validators and migrations must be non-yielding. Custom table validators receive a detached candidate, preventing validation from mutating live data. A repeated acknowledged commit reuses the existing encoded packet instead of recompressing it.
 - Reject unsafe revision overflow; check for direct writes during final release even when direct-change detection is disabled.
 - `GetStatus()` now exposes `UncertainCommit` and optional `LastStorageBytes` (most recent measured successful encoding; absent when unavailable), and store metrics expose background workers and recovered/uncertain commits.
 - Bounded concurrent shutdown releases apply to both regular and soft shutdown paths. A timeout reports failure rather than claiming every profile was saved.

@@ -5,7 +5,7 @@
 - Core version 1.2.0, record format 700.
 - Original legacy and modern compression blobs match the pinned upstream hashes.
 - Default messaging topic and restart identifiers retained for mixed-version deployments.
-- All original regression and benchmark fixtures carried forward; sixteen focused behavioral cases added (thirteen core, three receipts); execution results are separate from source inspection.
+- All original regression and benchmark fixtures carried forward; eighteen focused behavioral cases added (fifteen core, three receipts); execution results are separate from source inspection.
 - The portable CI runner uses real Luau with service stubs, not Roblox's live backend.
 
 ## Not yet confirmed

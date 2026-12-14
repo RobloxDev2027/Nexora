@@ -230,4 +230,29 @@ nexoraTest("Read-only diagnostics distinguish missing, malformed and valid recor
 	assert(store:_InspectRawRecord(record).State == "invalid")
 end)
 
+
+nexoraTest("Custom validators cannot yield or mutate the live candidate", function()
+	local session = profile()
+	local store = session.Store
+	store.Schema = {Inventory = {Validate = function(items) items[1] = "changed"; return true end}}
+	assert(store:Validate(session.Data))
+	assert(session.Data.Inventory[1] == "Potion")
+	store.Schema = {Coins = {Validate = function() coroutine.yield(); return true end}}
+	local ok, reason = session:Set("Coins", 999)
+	assert(not ok and string.find(reason, "CALLBACK_YIELDED", 1, true) ~= nil)
+	assert(session.Data.Coins == 10)
+end)
+
+nexoraTest("Yielding migrations are rejected without modifying input", function()
+	local session = profile()
+	local store = session.Store
+	store.SchemaVersion = 2
+	store.Config.Name = "MigrationFixture"
+	store.Config.Migrations = {[2] = function(data) data.Coins = 999; coroutine.yield() end}
+	local data = session:GetDataSnapshot()
+	local migrated, err = store:_ApplyMigrations(data, 1, session.Key)
+	assert(migrated == nil and string.find(err, "CALLBACK_YIELDED", 1, true) ~= nil)
+	assert(data.Coins == 10)
+end)
+
 print("Nexora focused regressions passed:", nexoraPassed)

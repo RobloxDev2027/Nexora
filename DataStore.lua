@@ -858,6 +858,18 @@ local function validateSchemaDefinition(schema: any): (boolean, string?)
 	return true
 end
 
+-- Validators/migrations can run inside UpdateAsync transforms and must not yield.
+local function runNonYielding(callback: (...any) -> ...any, ...: any): (boolean, any)
+	local thread = coroutine.create(callback)
+	local ok, result = coroutine.resume(thread, ...)
+	if not ok then return false, result end
+	if coroutine.status(thread) ~= "dead" then
+		coroutine.close(thread)
+		return false, "CALLBACK_YIELDED"
+	end
+	return true, result
+end
+
 local function validateRule(value: any, rule: SchemaRule, displayPath: string): (boolean, string?)
 	if value == nil then
 		if rule.Required == true and rule.Optional ~= true then
@@ -895,7 +907,8 @@ local function validateRule(value: any, rule: SchemaRule, displayPath: string): 
 		return false, "SCHEMA_ENUM:" .. displayPath
 	end
 	if rule.Validate then
-		local ok, result = pcall(rule.Validate, value, displayPath)
+		local candidate = if typeof(value) == "table" then clone(value) else value
+		local ok, result = runNonYielding(rule.Validate, candidate, displayPath)
 		if not ok then
 			return false, "SCHEMA_CUSTOM_ERROR:" .. tostring(result)
 		end
@@ -1681,7 +1694,7 @@ function NexusDataStore:_ApplyMigrations(data: Data, fromVersion: number, key: s
 			FromVersion = version,
 			ToVersion = targetVersion,
 		}
-		local ok, migrated = pcall(migration, working, context)
+		local ok, migrated = runNonYielding(migration, working, context)
 		if not ok then
 			return nil, "MIGRATION_FAILED:" .. targetVersion .. ":" .. tostring(migrated)
 		end
@@ -2441,13 +2454,9 @@ function NexusDataStore:_Commit(session: any, release: boolean, reason: string):
 						return nil
 					end
 					nextRevision = tonumber(record.Revision) or session.Revision
-					local repeatedEncoded, repeatedEncodeErr, repeatedReport = self:_EncodeRecord(record)
-					if repeatedEncoded == nil then
-						saveError = repeatedEncodeErr
-						return nil
-					end
-					encodeReport = repeatedReport
-					return persistWithKeyInfo(repeatedEncoded, keyInfo)
+					-- A previously committed packet is already validated by decoding it.
+					-- Reuse its exact wire representation instead of recompressing it.
+					return persistWithKeyInfo(raw, keyInfo)
 				end
 				if not self:_OwnsRecord(record, session) then
 					saveError = "SESSION_LOST"
