@@ -1,0 +1,27 @@
+name: Nexora CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Source invariants
+        run: python3 tools/verify_nexora.py && python3 tools/check_luau_style.py
+      - uses: actions/checkout@v4
+        with:
+          repository: luau-lang/luau
+          ref: 2a3d8937c19c8fd9f7b72b6ec9068c62760e6588
+          path: .luau-toolchain
+      - name: Build pinned Luau
+        run: make -C .luau-toolchain config=release luau luau-compile -j2
+      - name: Compile source and tests
+        run: .luau-toolchain/luau-compile --null DataStore.lua PlayersData.lua Compression.lua CompressionLatest.lua NexusReceipts.lua Data.lua SoftShutdownClient.client.lua tests/*.lua tests/*.luau
+      - name: Run behavioral and codec regressions
+        run: python3 tools/run_behavioral_tests.py --luau .luau-toolchain/luau

@@ -1,3 +1,155 @@
 # Nexora
 
-Roblox server-side persistence. Initial source import in progress; not a production release.
+**Typed, session-aware Roblox DataStore persistence.** Built for safe player progression, efficient autosaving, lossless compression and recovery.
+
+![Version](https://img.shields.io/badge/version-1.1.0--candidate-blue) ![Luau](https://img.shields.io/badge/Luau-strict-00a2ff) ![Record](https://img.shields.io/badge/record-700-informational)
+
+> **Release candidate.** Compilation, portable behavioral tests and Roblox test-universe testing are distinct. Do not deploy to production data until validated. No claim of market-leading performance is made without comparative measurements.
+
+## Installation
+
+Create these server-only ModuleScripts under ServerScriptService:
+
+```text
+Data
+├── Nexora                 (DataStore.lua)
+│   ├── PlayersData        (your existing template, or PlayersData.lua)
+│   ├── Compression        (Compression.lua)
+│   └── CompressionLatest  (CompressionLatest.lua)
+├── DataService
+└── DataBootstrap
+```
+
+Install NexusReceipts.lua separately if handling developer products. Keep original restart client identifiers for mixed-version compatibility.
+
+### DataService
+
+```lua
+--!strict
+--!native
+--!optimize 2
+
+local Nexora = require(script.Parent.Nexora)
+local PlayersData = require(script.Parent.Nexora.PlayersData)
+
+local Store = Nexora.new({
+    Name = "PlayerData",
+    Template = PlayersData,
+    Compression = true,
+    CompressionPolicy = "adaptive",
+    CompressionStrategy = "balanced",
+    EnableModernCompression = false,
+    AutoSave = true,
+    AutoSaveInterval = 30,
+    AutoSaveJitter = 0.15,
+    AutoSaveRetryInterval = 5,
+    DirectChangeScanInterval = 1,
+    DetectDirectChanges = true,
+    ValidateOnWrite = true,
+    SkipUnchangedMutations = true,
+    BudgetAware = true,
+    WaitForSessionLock = true,
+    EnableSessionHandoff = true,
+})
+
+return Store
+```
+
+### DataBootstrap
+
+```lua
+--!strict
+local Players = game:GetService("Players")
+local Store = require(script.Parent.DataService)
+
+Store:On("PlayerLoadFailed", function(player, reason)
+    warn("Nexora load failed:", player.UserId, reason)
+    if player.Parent == Players then player:Kick("Data unavailable. Please rejoin.") end
+end)
+
+Store:On("SessionLost", function(profile, reason)
+    warn("Nexora session lost:", profile.Key, reason)
+    if profile.Player and profile.Player.Parent == Players then profile.Player:Kick("Data session lost. Please rejoin.") end
+end)
+
+Store:On("PlayerReleaseFailed", function(player, reason)
+    warn("Nexora release failed:", player.UserId, reason)
+end)
+
+Store:AttachPlayerLifecycle()
+Store:BindToClose()
+```
+
+Use one lifecycle manager per logical store. Do not run two competing persistence libraries against the same key.
+
+### Player mutations
+
+```lua
+local profile, err = Store:WaitForSession(player, 10)
+if not profile then return false, err end
+local ok, reason = profile:Award("Coins", 100)
+if not ok then return false, reason end
+return true
+```
+
+Use server-authorized reward amounts. Prefer controlled mutations over direct table writes, especially during release. Direct changes during final release cannot be guaranteed to persist. Never acknowledge purchases from a normal/deferred save.
+
+## API
+
+| Store | Purpose |
+| --- | --- |
+| new(config) | Construct typed store |
+| StartSessionAsync / OpenAsync | Acquire key with exclusive ownership |
+| StartPlayerSessionAsync / OpenPlayerAsync | Acquire player profile |
+| GetProfile / GetSession | Read active profile |
+| WaitForSession | Wait with timeout |
+| PeekAsync | Read without ownership |
+| SaveAsync / ReleaseAsync / CloseAsync | Persist, release, shut down |
+| ListVersionsAsync / GetVersionAsync / PreviewRestoreAsync | Read-only recovery |
+| GetStorageForecast / GetCompressionReport | Inspect estimated persisted bytes |
+| GetMetrics / GetHealth / GetPerformanceReport | Diagnostics |
+| GetOrderedStore | Leaderboard integration |
+
+| Profile | Purpose |
+| --- | --- |
+| Data | Typed player state |
+| Get / TryGet / GetOr / Has | Read path |
+| Set / Delete / Increment / Toggle | Mutate path |
+| Award / Spend / Append / RemoveAt | Convenience mutations |
+| Mutate / Patch / UpdatePath | Transaction helpers |
+| Snapshot / Restore / DiffFromPersisted | Local recovery and inspection |
+| IsPersisted(path, expected) | Check last locally confirmed durable snapshot (not a live backend read) |
+| SaveAsync / EndSessionAsync / ReleaseAsync | Persistence lifecycle |
+| Watch / GetStatus / GetStats | Observability |
+
+See the [full upstream API reference](docs/NexusDataStore-v9-reference.md) for inherited configuration and methods. Its old version numbers are historical.
+
+## Compression and capacity
+
+- Balanced strategy selects a supported candidate and compares it with raw storage.
+- For size-first operation use CompressionStrategy = "smallest", SearchAllCodecs = true, CompressionMinBytes = 0 and CompressionPolicy = "adaptive". This consumes more CPU than balanced.
+- Both legacy codecs 230–233 and modern codec 250 remain readable with their corresponding modules. Modern writing is opt-in.
+- JSON size is an estimate of storage representation, not an assertion of network bytes. The conservative per-record ceiling is 3,900,000 bytes. No compression scheme can guarantee that arbitrarily growing data fits. Monitor forecasts, bound inventories where appropriate, and design archival strategies before hitting limits.
+- Do not remove receipt IDs to save bytes unless a separately proven deduplication strategy exists.
+
+## Migrating from NexusDataStore v9
+
+Keep Name, Scope, KeyPrefix, PlayerKey, schema version, template and codec modules unchanged. Record format 700, default messaging topic, and restart remote identifiers remain unchanged. Test in a separate universe with test keys. Do not enable codec 250 until all live readers support it. Do not replace the old codec with the modern module. Never create a new key prefix merely to rebrand. Inspect version history before any recovery action.
+
+## 1.1.0 changes
+
+Read-only template checks remove discarded reconciliation clones; reconciliation uses one root clone rather than cloning every nested branch. Optional exhaustive supported-codec search, exact candidate measurement, skipped redundant Base64 conversion, staggered initial autosave, shorter failed/deferred-save scheduling, release fences, typed aliases, persisted receipt proof, and guards for missing/replaced ledgers and yielding grants.
+
+## Validation
+
+```bash
+python3 tools/verify_nexora.py
+python3 tools/check_luau_style.py
+python3 tools/run_behavioral_tests.py --luau luau
+```
+
+See [Actions](https://github.com/RobloxDev2027/Nexora/actions) for actual CI outcomes. CLI compilation is not full Roblox-aware static analysis. Run Studio type analysis, real multi-server lock/handoff tests, backend failure and shutdown tests, codec round trips and comparable p50/p95/p99 latency, CPU, memory and bytes benchmarks before claiming production readiness or performance leadership.
+
+## Provenance
+
+Based on [NexusDataStore v9](https://github.com/SillyDev2026/NexusDataStore/tree/77393480a2439abccccbd66e5db820970010f078). Existing codec source and legacy wire identifiers are intentionally retained. This is an independent successor repository; no changes were made to the original.
